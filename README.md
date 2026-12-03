@@ -47,8 +47,8 @@ Around the graph the server tracks:
 
 - **Sandbox references** — `find` increments a snapshot's refcount (the rollout
   now holds it); the client `unref`s when done. Zero-ref victims are drainable.
-- **Eviction** — a background loop (`src/cache_policy_enforcer.rs`) enforces TTL
-  + memory watermarks; marked sandboxes flow to the deletion loop via drain.
+- **Eviction** — the selected policy frees cache space. The background loop
+  checks TTL for enabled policies. Marked sandboxes flow to the deletion loop via drain.
 - **Fork-cost EMA** — a per-task moving average of client-reported fork times,
   shared across workers so each can size its snapshot threshold.
 
@@ -59,9 +59,10 @@ Around the graph the server tracks:
   (`src/request_handler.rs`).
 - Shared state is `Arc<Mutex<TVCache>>`, where `TVCache` is
   `HashMap<task_id, Arc<Mutex<ToolCallGraph>>>` (`src/tvcache.rs`).
-- **Lock ordering** (`src/types.rs`): take the cache-map lock only to look up /
-  insert a TCG handle, release it, *then* lock that one TCG. Never hold two TCG
-  locks at once; cross-TCG operations iterate a snapshot and lock one at a time.
+- **Lock ordering** (`src/types.rs`): take the cache-map lock before any TCG lock.
+  Most requests release it before using a TCG. LRU and LFU serialize admission
+  and access tracking across tasks to enforce a single byte budget. Cross-TCG
+  operations lock one TCG at a time.
 
 ## Build & run
 
@@ -73,7 +74,73 @@ RUST_LOG=debug cargo run        # tracing via EnvFilter
 cargo test
 ```
 
-`--eviction-policy` accepts `ttl_and_watermark` (default) or `none`.
+Choose a policy for the live server with `--eviction-policy`.
+
+| Policy | Behavior |
+| --- | --- |
+| `ttl_and_watermark` (default) | Every five seconds, prune expired subtrees and evict up to the high watermark, starting with subtrees with the fewest exact-path hits. |
+| `lru` | On insert, evict subtrees rooted at the least recently used entries until the new entry fits. |
+| `lfu` | On insert, evict subtrees rooted at the entries with the fewest hits. Break ties using LRU. |
+| `cost_aware` | Rank subtrees by estimated tool time saved per byte. When space is tight, admit a result only if its benefit exceeds the combined benefit of the subtrees it would displace. |
+| `none` | Disable eviction. |
+
+LRU and LFU count exact value hits and snapshot prefix hits. Insertion also
+updates recency. Both keep the insertion path and its ancestors, and reject the
+insert if that path alone exceeds the budget. They use the server's existing
+byte accounting for keys, values, metadata, and sandbox IDs. The sandbox files
+themselves are outside this accounting. A leased sandbox stays available to its
+holder until the client releases it. The high watermark defaults to 1 GiB. The
+low watermark flag is accepted for compatibility and currently has no effect.
+
+`cost_aware` estimates each result's benefit as recent requests times its last
+uncached runtime. It counts hits and misses over the last 4,096 lookups across
+tasks. Set `--recent-request-window=N` to change the window. Runtime has a 1 ms
+floor for ranking. The policy sums each subtree's benefit and accounted bytes,
+then plans the eviction before changing the cache. An accepted insert can
+create path nodes without values when a stateful result's parents are missing.
+Those nodes count toward the budget. Snapshot handles count as bytes and keep
+the existing lease and cleanup rules. The policy score covers exact tool values.
+
+To use LRU during post-training, start the server as usual with the policy flag
+and point your existing TVClient connection at it.
+
+```bash
+cargo run --release -- --eviction-policy=lru --high-watermark-mb=64
+```
+
+### CPU replay
+
+The same executable can replay ordered JSONL calls without opening a network
+socket. Each line contains a `task_id`, a `path` of cache keys, the exact `value`
+that would be inserted on a miss, and uncached `runtime_ms`. Use `null` for a
+call whose result is ineligible for admission. Use a one-element path for
+read-only results with no stateful prefix.
+
+```jsonl
+{"task_id":"example","path":["a"],"value":"A","runtime_ms":10}
+{"task_id":"example","path":["a"],"value":"A","runtime_ms":10}
+{"task_id":"example","path":["a"],"value":"A","runtime_ms":10}
+{"task_id":"example","path":["b"],"value":"B","runtime_ms":5}
+{"task_id":"example","path":["c"],"value":"C","runtime_ms":15}
+{"task_id":"example","path":["a"],"value":"A","runtime_ms":10}
+```
+
+Save those lines as `calls.jsonl` and select a policy and budget.
+
+```bash
+cargo run --release -- --simulate=calls.jsonl --eviction-policy=lru --high-watermark-bytes=70
+cargo run --release -- --simulate=calls.jsonl --eviction-policy=lfu --high-watermark-bytes=70
+cargo run --release -- --simulate=calls.jsonl --eviction-policy=cost_aware --high-watermark-bytes=70
+```
+
+The report gives hit rate, tool execution time avoided, rejected inserts, and
+peak accounted bytes after enforcing the policy. Replay uses the live request
+handler. It models exact result lookups and excludes sandbox restore time and
+network overhead. For `ttl_and_watermark`, replay checks the watermark after
+each insert. The live server checks it on its five-second timer.
+
+Policy rankings live in separate files under `src/eviction/`. Add a policy name
+and its ranking there to make it available to both entry points.
 
 ## Wire protocol
 

@@ -2,15 +2,16 @@ mod cache_policy_enforcer;
 mod eviction;
 mod protocol_primitives;
 mod request_handler;
+mod simulator;
 mod tcg;
 mod tvcache;
 mod types;
 mod utils;
 
 use std::sync::Arc;
-use std::{env, io};
+use std::{env, fs::File, io, io::BufReader, path::PathBuf};
 
-use eviction::{EvictionPolicyConfig, EvictionPolicyName};
+use eviction::EvictionPolicyConfig;
 use request_handler::RequestHandler;
 use tokio::{net::TcpListener, sync::Mutex};
 use tracing::{error, info};
@@ -20,16 +21,30 @@ use types::CacheSharedObject;
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    let (eviction_policy_config, simulation) = parse_args()?;
+    let cache_shared_object: CacheSharedObject = Arc::new(Mutex::new(TVCache::new()));
+    let request_handler = Arc::new(RequestHandler::new(
+        cache_shared_object.clone(),
+        eviction_policy_config.clone(),
+    ));
+    if let Some(path) = simulation {
+        let input = BufReader::new(File::open(path)?);
+        let summary = simulator::replay(
+            input,
+            &request_handler,
+            &cache_shared_object,
+            &eviction_policy_config,
+        )
+        .await?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
     init_tracing();
 
     let listener = TcpListener::bind("0.0.0.0:7878").await?;
-    let eviction_policy_config = parse_eviction_policy_config();
-
-    let cache_shared_object: CacheSharedObject = Arc::new(Mutex::new(TVCache::new()));
-    let eviction_cache = Arc::clone(&cache_shared_object);
-
     tokio::spawn(async move {
-        cache_policy_enforcer::run_eviction_loop(eviction_cache, eviction_policy_config).await;
+        cache_policy_enforcer::run_eviction_loop(cache_shared_object, eviction_policy_config).await;
     });
 
     info!("listening on 127.0.0.1:7878 with tokio");
@@ -37,12 +52,9 @@ async fn main() -> io::Result<()> {
     loop {
         match listener.accept().await {
             Ok((tcp_stream, _ /*this is socket attress but I am nto usin this */)) => {
-                let cache_shared_object = Arc::clone(&cache_shared_object);
-                let stream = tcp_stream;
-
+                let request_handler = Arc::clone(&request_handler);
                 tokio::spawn(async move {
-                    let request_handler = RequestHandler::new(cache_shared_object);
-                    request_handler.handle_stream(stream).await;
+                    request_handler.handle_stream(tcp_stream).await;
                 });
             }
             Err(error) => {
@@ -58,26 +70,34 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 }
 
-fn parse_eviction_policy_config() -> EvictionPolicyConfig {
-    let mut eviction_policy = String::from("ttl_and_watermark");
-    let mut high_watermark_mb = 1024;
-    let mut low_watermark_mb = 768;
-
+fn parse_args() -> io::Result<(EvictionPolicyConfig, Option<PathBuf>)> {
+    let mut config = EvictionPolicyConfig::default();
+    let mut simulation = None;
     for arg in env::args().skip(1) {
         if let Some(value) = arg.strip_prefix("--eviction-policy=") {
-            eviction_policy = value.to_string();
+            config.policy_name = value.parse().map_err(invalid_arg)?;
+        } else if let Some(value) = arg.strip_prefix("--high-watermark-bytes=") {
+            config.high_watermark_bytes = value.parse().map_err(invalid_arg)?;
         } else if let Some(value) = arg.strip_prefix("--high-watermark-mb=") {
-            high_watermark_mb = value.parse().unwrap_or(high_watermark_mb);
+            config.high_watermark_bytes =
+                u64::from(value.parse::<u32>().map_err(invalid_arg)?) * 1024 * 1024;
         } else if let Some(value) = arg.strip_prefix("--low-watermark-mb=") {
-            low_watermark_mb = value.parse().unwrap_or(low_watermark_mb);
+            config.low_watermark_bytes =
+                u64::from(value.parse::<u32>().map_err(invalid_arg)?) * 1024 * 1024;
+        } else if let Some(value) = arg.strip_prefix("--recent-request-window=") {
+            config.recent_request_window = value.parse().map_err(invalid_arg)?;
+        } else if let Some(value) = arg.strip_prefix("--simulate=") {
+            simulation = Some(PathBuf::from(value));
+        } else if arg == "--help" || arg == "-h" {
+            println!("Usage: tvcache [--eviction-policy=ttl_and_watermark|lru|lfu|cost_aware|none] [--high-watermark-mb=N | --high-watermark-bytes=N] [--low-watermark-mb=N] [--recent-request-window=N] [--simulate=FILE.jsonl]");
+            std::process::exit(0);
+        } else {
+            return Err(invalid_arg(format!("unknown argument {arg:?}. See --help")));
         }
     }
+    Ok((config, simulation))
+}
 
-    let policy_name = match eviction_policy.as_str() {
-        "none" => EvictionPolicyName::None,
-        "ttl_and_watermark" => EvictionPolicyName::TtlAndWatermark,
-        _ => EvictionPolicyName::TtlAndWatermark,
-    };
-
-    EvictionPolicyConfig::new(policy_name, high_watermark_mb, low_watermark_mb)
+fn invalid_arg(error: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
 }

@@ -1,39 +1,79 @@
-pub mod ttl_and_watermark;
+pub(crate) mod cost_aware;
+mod lfu;
+mod lru;
+pub(crate) mod subtree;
+pub(crate) mod ttl_and_watermark;
 
-#[derive(Clone, Debug, Default)]
+use crate::tcg::Node;
+use std::num::NonZeroUsize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictionPolicyName {
-    #[default]
     None,
     TtlAndWatermark,
+    Lru,
+    Lfu,
+    CostAware,
+}
+
+impl EvictionPolicyName {
+    pub fn is_bounded(self) -> bool {
+        self.bounded_rank().is_some() || self == Self::CostAware
+    }
+
+    pub fn bounded_rank(self) -> Option<fn(&Node) -> (u64, u64)> {
+        match self {
+            Self::Lru => Some(lru::rank),
+            Self::Lfu => Some(lfu::rank),
+            Self::None | Self::TtlAndWatermark | Self::CostAware => None,
+        }
+    }
+}
+
+impl std::str::FromStr for EvictionPolicyName {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "none" => Ok(Self::None),
+            "ttl_and_watermark" => Ok(Self::TtlAndWatermark),
+            "lru" => Ok(Self::Lru),
+            "lfu" => Ok(Self::Lfu),
+            "cost_aware" => Ok(Self::CostAware),
+            _ => Err(format!(
+                "unknown eviction policy {name:?}. Choose none, ttl_and_watermark, lru, lfu, or cost_aware"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for EvictionPolicyName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::TtlAndWatermark => "ttl_and_watermark",
+            Self::Lru => "lru",
+            Self::Lfu => "lfu",
+            Self::CostAware => "cost_aware",
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct EvictionPolicyConfig {
     pub policy_name: EvictionPolicyName,
-    pub high_watermark_mb: u32,
-    pub low_watermark_mb: u32,
-}
-
-impl EvictionPolicyConfig {
-    pub fn new(
-        policy_name: EvictionPolicyName,
-        high_watermark_mb: u32,
-        low_watermark_mb: u32,
-    ) -> Self {
-        Self {
-            policy_name,
-            high_watermark_mb,
-            low_watermark_mb,
-        }
-    }
+    pub high_watermark_bytes: u64,
+    pub low_watermark_bytes: u64,
+    pub recent_request_window: NonZeroUsize,
 }
 
 impl Default for EvictionPolicyConfig {
     fn default() -> Self {
         Self {
-            policy_name: EvictionPolicyName::None,
-            high_watermark_mb: 1024,
-            low_watermark_mb: 768,
+            policy_name: EvictionPolicyName::TtlAndWatermark,
+            high_watermark_bytes: 1024 * 1024 * 1024,
+            low_watermark_bytes: 768 * 1024 * 1024,
+            recent_request_window: NonZeroUsize::new(4096).unwrap(),
         }
     }
 }

@@ -8,11 +8,10 @@ pub type CacheSharedObject = Arc<Mutex<TVCache>>;
 pub type TcgSharedObject = Arc<Mutex<ToolCallGraph>>;
 pub type CacheSnapshotObject = Vec<(String, TcgSharedObject)>;
 
-// Lock ordering rule:
-// Acquire the cache map lock only to look up or insert a TcgSharedObject, and release
-// it before locking the TCG (snapshot pattern). Never hold two TCG locks at once;
-// cross-TCG operations (DumpAll, ListSandboxCandidates, DrainReclaimableSandboxes,
-// eviction) iterate a snapshot and lock TCGs one at a time.
+// Lock ordering: never acquire the cache map while holding a TCG, or hold two
+// TCG locks at once. Most requests release the map lock before locking a TCG.
+// Bounded policies keep the map locked across admission, ranking, and insertion,
+// and serialize changes to sizes or rankings with that operation.
 //
 // All per-TCG sandbox reference-count and victim state lives inside ToolCallGraph,
 // covered by that TCG's own lock, so request handlers never share a lock across TCGs.

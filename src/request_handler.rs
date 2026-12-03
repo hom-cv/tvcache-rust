@@ -4,6 +4,7 @@ use tokio::net::TcpStream;
 use tracing::error;
 
 use crate::{
+    eviction::{cost_aware, subtree, EvictionPolicyConfig, EvictionPolicyName},
     protocol_primitives,
     tvcache::tcg_entries_to_json,
     types::{
@@ -14,11 +15,12 @@ use crate::{
 
 pub struct RequestHandler {
     cache: CacheSharedObject,
+    eviction: EvictionPolicyConfig,
 }
 
 impl RequestHandler {
-    pub fn new(cache: CacheSharedObject) -> Self {
-        return Self { cache: cache };
+    pub fn new(cache: CacheSharedObject, eviction: EvictionPolicyConfig) -> Self {
+        Self { cache, eviction }
     }
 
     pub async fn handle_stream(&self, mut stream: TcpStream) {
@@ -159,7 +161,7 @@ impl RequestHandler {
         }
     }
 
-    async fn execute_request(&self, request: Request) -> Response {
+    pub(crate) async fn execute_request(&self, request: Request) -> Response {
         match request {
             Request::Insert {
                 task_id,
@@ -170,14 +172,80 @@ impl RequestHandler {
                 ttl_present,
                 ttl,
             } => {
-                let tcg = {
-                    let mut cache = self.cache.lock().await;
-                    cache.get_tcg(task_id)
+                let mut cache = self.cache.lock().await;
+                let tcg = cache.get_tcg(task_id.clone());
+                let policy = self.eviction.policy_name;
+                let use_cost_model = policy == EvictionPolicyName::CostAware;
+                let rejected = Response::InsertResult {
+                    value_inserted: false,
+                    sandbox_inserted: false,
                 };
+                if policy.is_bounded() {
+                    let budget = self.eviction.high_watermark_bytes;
+                    let size = tcg.lock().await.insertion_size(
+                        &path,
+                        value.as_deref(),
+                        sandbox_id.as_deref(),
+                        use_cost_model,
+                    );
+                    let Some(size) = size.filter(|size| {
+                        size.entry_bytes <= u64::from(u32::MAX)
+                            && size.entry_bytes + size.ancestor_bytes + size.missing_ancestor_bytes
+                                <= budget
+                    }) else {
+                        // Evicting other entries cannot fit this path.
+                        return rejected;
+                    };
+                    let entries = cache.entries_snapshot();
+                    let projected = subtree::total_size(&entries).await - size.previous_bytes
+                        + size.entry_bytes
+                        + size.missing_ancestor_bytes;
+                    let bytes_to_free = projected.saturating_sub(budget);
+                    if bytes_to_free > 0 {
+                        if let Some(rank) = policy.bounded_rank() {
+                            subtree::prune_to_fit(
+                                &entries,
+                                bytes_to_free,
+                                rank,
+                                Some((&task_id, &path)),
+                            )
+                            .await;
+                        } else {
+                            // A merge into an existing value does not add another
+                            // source of savings. Snapshot handles add size only.
+                            let incoming_benefit = if value.is_some() && !size.had_value {
+                                cache.recent_requests.benefit(&task_id, &path, runtime)
+                            } else {
+                                0
+                            };
+                            if !cost_aware::admit_under_pressure(
+                                &entries,
+                                &cache.recent_requests,
+                                (&task_id, &path),
+                                bytes_to_free,
+                                incoming_benefit,
+                            )
+                            .await
+                            {
+                                return rejected;
+                            }
+                        }
+                    }
+                } else {
+                    drop(cache);
+                }
 
                 let (value_inserted, sandbox_inserted) = {
                     let mut tcg = tcg.lock().await;
-                    tcg.insert(path, value, sandbox_id, runtime, ttl, ttl_present)
+                    tcg.insert(
+                        path,
+                        value,
+                        sandbox_id,
+                        runtime,
+                        ttl,
+                        ttl_present,
+                        use_cost_model,
+                    )
                 };
 
                 Response::InsertResult {
@@ -187,10 +255,25 @@ impl RequestHandler {
             }
 
             Request::Find { task_id, path } => {
-                let tcg = {
-                    let mut cache = self.cache.lock().await;
+                let mut cache = self.cache.lock().await;
+                let tcg = if self.eviction.policy_name == EvictionPolicyName::CostAware {
+                    cache.recent_requests.record(
+                        &task_id,
+                        &path,
+                        self.eviction.recent_request_window,
+                    );
+                    let Some(tcg) = cache.peek_tcg(&task_id) else {
+                        return Response::FindResult {
+                            value: None,
+                            sandbox_path: None,
+                            sandbox_id: None,
+                        };
+                    };
+                    tcg
+                } else {
                     cache.get_tcg(task_id)
                 };
+                let _cache_guard = self.eviction.policy_name.is_bounded().then_some(cache);
 
                 {
                     let mut tcg = tcg.lock().await;
@@ -264,14 +347,12 @@ impl RequestHandler {
                 //     records_with_tcgs.push((cache.get_tcg(record.task_id.clone()), record));
                 // }
 
-                let records_with_tcgs = {
-                    let mut cache = self.cache.lock().await;
-
-                    sandbox_eviction_records
-                        .into_iter()
-                        .map(|record| (cache.get_tcg(record.task_id.clone()), record))
-                        .collect::<Vec<_>>()
-                };
+                let mut cache = self.cache.lock().await;
+                let records_with_tcgs = sandbox_eviction_records
+                    .into_iter()
+                    .map(|record| (cache.get_tcg(record.task_id.clone()), record))
+                    .collect::<Vec<_>>();
+                let _cache_guard = self.eviction.policy_name.is_bounded().then_some(cache);
 
                 for (tcg, record) in records_with_tcgs {
                     let mut tcg = tcg.lock().await;
@@ -531,5 +612,128 @@ impl RequestHandler {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::{eviction::EvictionPolicyName, tvcache::TVCache};
+
+    fn path(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| key.to_string()).collect()
+    }
+
+    async fn insert(handler: &RequestHandler, keys: &[&str], sandbox_id: Option<&str>) -> Response {
+        handler
+            .execute_request(Request::Insert {
+                task_id: "task".into(),
+                path: path(keys),
+                value: Some("v".into()),
+                sandbox_id: sandbox_id.map(str::to_string),
+                runtime: 1,
+                ttl: None,
+                ttl_present: false,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn bounded_insert_keeps_its_prefix_and_defers_leased_sandbox_cleanup() {
+        let cache = Arc::new(Mutex::new(TVCache::new()));
+        let handler = RequestHandler::new(
+            cache,
+            EvictionPolicyConfig {
+                policy_name: EvictionPolicyName::Lru,
+                high_watermark_bytes: 71,
+                ..Default::default()
+            },
+        );
+        insert(&handler, &["a"], Some("s")).await;
+        insert(&handler, &["b"], None).await;
+        assert!(matches!(
+            insert(&handler, &["a", "c"], None).await,
+            Response::InsertResult {
+                value_inserted: true,
+                ..
+            }
+        ));
+        let lookup = |keys: &[&str]| Request::Find {
+            task_id: "task".into(),
+            path: path(keys),
+        };
+        assert!(matches!(
+            handler.execute_request(lookup(&["b"])).await,
+            Response::FindResult { value: None, .. }
+        ));
+        assert!(
+            matches!(handler.execute_request(lookup(&["a"])).await, Response::FindResult { sandbox_id: Some(id), .. } if id == "s")
+        );
+
+        insert(&handler, &["d"], None).await; // Removes a/c.
+        insert(&handler, &["e"], None).await; // Removes a while its sandbox is leased.
+        assert!(matches!(
+            handler.execute_request(lookup(&["a"])).await,
+            Response::FindResult { value: None, .. }
+        ));
+        assert!(
+            matches!(handler.execute_request(Request::DrainReclaimableSandboxes).await,
+                         Response::ReclaimableSandboxes { sandboxes } if sandboxes.is_empty())
+        );
+        handler
+            .execute_request(Request::UnrefSandbox {
+                task_id: "task".into(),
+                sandbox_id: "s".into(),
+            })
+            .await;
+        assert!(
+            matches!(handler.execute_request(Request::DrainReclaimableSandboxes).await,
+                         Response::ReclaimableSandboxes { sandboxes } if sandboxes.len() == 1 && sandboxes[0].sandbox_id == "s")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_inserts_share_one_budget_across_tasks() {
+        let cache = Arc::new(Mutex::new(TVCache::new()));
+        let handler = Arc::new(RequestHandler::new(
+            cache.clone(),
+            EvictionPolicyConfig {
+                policy_name: EvictionPolicyName::Lfu,
+                high_watermark_bytes: 70,
+                ..Default::default()
+            },
+        ));
+        let mut inserts = tokio::task::JoinSet::new();
+        for index in 0..16 {
+            let handler = Arc::clone(&handler);
+            inserts.spawn(async move {
+                handler
+                    .execute_request(Request::Insert {
+                        task_id: index.to_string(),
+                        path: path(&["a"]),
+                        value: Some("v".into()),
+                        sandbox_id: None,
+                        runtime: 1,
+                        ttl: None,
+                        ttl_present: false,
+                    })
+                    .await
+            });
+        }
+        while let Some(response) = inserts.join_next().await {
+            assert!(matches!(
+                response.unwrap(),
+                Response::InsertResult {
+                    value_inserted: true,
+                    ..
+                }
+            ));
+        }
+        let entries = cache.lock().await.entries_snapshot();
+        assert_eq!(subtree::total_size(&entries).await, 70);
     }
 }

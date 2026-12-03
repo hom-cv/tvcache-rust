@@ -3,6 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
 
 use crate::{
+    eviction::cost_aware::RecentRequests,
     tcg::ToolCallGraph,
     types::{CacheSnapshotObject, TcgSharedObject},
 };
@@ -10,6 +11,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct TVCache {
     pub tcgs: HashMap<String, TcgSharedObject>,
+    pub(crate) recent_requests: RecentRequests,
 }
 
 impl TVCache {

@@ -3,8 +3,11 @@ use std::time::Duration;
 use tracing::info;
 
 use crate::{
-    eviction::{ttl_and_watermark, EvictionPolicyConfig, EvictionPolicyName, EvictionResult},
+    eviction::{
+        subtree, ttl_and_watermark, EvictionPolicyConfig, EvictionPolicyName, EvictionResult,
+    },
     types::{CacheSharedObject, TcgSharedObject},
+    utils,
 };
 
 #[derive(Debug)]
@@ -42,7 +45,7 @@ pub async fn run_eviction_loop(cache: CacheSharedObject, config: EvictionPolicyC
             );
         }
 
-        let result = enforce_policy(&config, cache.clone()).await;
+        let result = enforce_policy(&config, &cache).await;
 
         info!(
             nodes_removed = result.nodes_removed,
@@ -78,8 +81,8 @@ fn log_cache_size_summary(
     info!(
         policy_name = ?config.policy_name,
         total_cache_size_in_bytes,
-        high_watermark_bytes = config.high_watermark_mb as u64 * 1024 * 1024,
-        low_watermark_bytes = config.low_watermark_mb as u64 * 1024 * 1024,
+        high_watermark_bytes = config.high_watermark_bytes,
+        low_watermark_bytes = config.low_watermark_bytes,
         total_tcgs,
         "cache size before eviction enforcement"
     );
@@ -87,10 +90,15 @@ fn log_cache_size_summary(
 
 pub async fn enforce_policy(
     config: &EvictionPolicyConfig,
-    cache: CacheSharedObject,
+    cache: &CacheSharedObject,
 ) -> EvictionResult {
-    match &config.policy_name {
+    match config.policy_name {
         EvictionPolicyName::None => EvictionResult::default(),
         EvictionPolicyName::TtlAndWatermark => ttl_and_watermark::enforce(cache, config).await,
+        EvictionPolicyName::Lru | EvictionPolicyName::Lfu | EvictionPolicyName::CostAware => {
+            // Keep expiry from removing a parent during a bounded insertion.
+            let cache = cache.lock().await;
+            subtree::expire(&cache.entries_snapshot(), utils::current_utc_seconds()).await
+        }
     }
 }

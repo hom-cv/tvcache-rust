@@ -4,6 +4,18 @@ use crate::utils;
 use serde::Serialize;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// A logical clock orders accesses across task graphs without comparing wall times.
+static ACCESS_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+pub struct InsertionSize {
+    pub ancestor_bytes: u64,
+    pub missing_ancestor_bytes: u64,
+    pub previous_bytes: u64,
+    pub entry_bytes: u64,
+    pub had_value: bool,
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ToolCallGraph {
@@ -23,6 +35,46 @@ impl ToolCallGraph {
         Self::default()
     }
 
+    pub fn insertion_size(
+        &self,
+        path: &[String],
+        value: Option<&str>,
+        sandbox_id: Option<&str>,
+        allow_missing_ancestors: bool,
+    ) -> Option<InsertionSize> {
+        let (key, parents) = path.split_last()?;
+        let mut parent = Some(&self.root);
+        let mut ancestor_bytes = 0;
+        let mut missing_ancestor_bytes = 0;
+        for component in parents {
+            parent = parent.and_then(|node| node.children.get(component));
+            match parent {
+                Some(node) => ancestor_bytes += u64::from(node.size_in_bytes),
+                None if allow_missing_ancestors => {
+                    let size =
+                        u32::try_from(Node::accounted_size(component.len(), None, None)).ok()?;
+                    missing_ancestor_bytes += u64::from(size);
+                }
+                None => return None,
+            }
+        }
+
+        let existing = parent.and_then(|node| node.children.get(key));
+        let existing_value = existing.and_then(|node| node.value.as_deref());
+        let existing_sandbox = existing.and_then(|node| node.sandbox_id.as_deref());
+        Some(InsertionSize {
+            ancestor_bytes,
+            missing_ancestor_bytes,
+            previous_bytes: existing.map_or(0, |node| u64::from(node.size_in_bytes)),
+            entry_bytes: Node::accounted_size(
+                key.len(),
+                value.or(existing_value),
+                existing_sandbox.or(sandbox_id),
+            ),
+            had_value: existing_value.is_some(),
+        })
+    }
+
     pub fn insert(
         &mut self,
         path: Vec<String>,
@@ -31,6 +83,7 @@ impl ToolCallGraph {
         runtime: u32,
         ttl: Option<u32>,
         ttl_exists: bool,
+        allow_missing_ancestors: bool,
     ) -> (bool, bool) {
         if path.is_empty() {
             return (false, false);
@@ -41,12 +94,22 @@ impl ToolCallGraph {
 
         for (idx, p) in path.into_iter().enumerate() {
             if idx < last_idx {
-                if let Some(next) = curr.children.get_mut(&p) {
-                    curr = next;
-                } else {
-                    // Not inserting, so no need to call update size.
-                    return (false, false);
-                }
+                let key_bytes = p.len();
+                curr = match curr.children.entry(p) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) if allow_missing_ancestors => {
+                        // The insertion size check has already accounted for this path node.
+                        let size_in_bytes = Node::accounted_size(key_bytes, None, None) as u32;
+                        self.number_of_nodes += 1;
+                        self.size_in_bytes += u64::from(size_in_bytes);
+                        entry.insert(Node {
+                            size_in_bytes,
+                            last_access: ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                            ..Node::default()
+                        })
+                    }
+                    Entry::Vacant(_) => return (false, false),
+                };
             } else {
                 let path_entry_size_in_bytes = p.len() as u32;
                 let mut sandbox_id_consumed = false;
@@ -89,6 +152,8 @@ impl ToolCallGraph {
                     sandbox_id_consumed = true;
                 }
 
+                new_node.last_access = ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+
                 new_node.update_size_in_bytes(path_entry_size_in_bytes);
                 self.size_in_bytes =
                     self.size_in_bytes - old_size_in_bytes as u64 + new_node.size_in_bytes as u64;
@@ -130,6 +195,10 @@ impl ToolCallGraph {
                 if curr_path.len() == path_len {
                     curr.number_of_cache_hits += 1;
                     value_of_path = curr.value.clone();
+                    if value_of_path.is_some() {
+                        curr.eviction_hits += 1;
+                        curr.last_access = ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             } else {
                 // The path has diverged from the tcg, so return what you have seen so far, if value is found, return it
@@ -150,6 +219,8 @@ impl ToolCallGraph {
             // if we start seeing errors here, lets add more logs and reproduce it.
 
             sandbox_node.number_of_lpm_hits += 1;
+            sandbox_node.eviction_hits += 1;
+            sandbox_node.last_access = ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         }
 
         return (value_of_path, (sandbox_path, sandbox_id));
