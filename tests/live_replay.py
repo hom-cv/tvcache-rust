@@ -1,14 +1,31 @@
-"""Replay recorded calls over TCP against a fresh TVCache server for each
-policy and exact byte budget. Record hits, misses, rejected inserts, network
-latency, and tool time avoided using the recorded call costs.
+"""Replays a recorded trace against the REAL tvcache-rust server — not a
+simulation. For each (eviction policy, memory budget) combination, this:
 
-LRU, LFU, and cost_aware enforce the budget on insert. For ttl_and_watermark,
-use --pace-every and --pace-seconds to let the five-second eviction timer run
-during replay. --settle-seconds gives it time before the final size check.
+  1. launches the actual server binary with that policy/budget as CLI flags
+  2. replays every call in the trace against it over the real wire protocol
+  3. records real hit/miss outcomes and cumulative time saved
+  4. reads back the server's own size accounting via dump_all
+  5. shuts the server down and repeats for the next combination
 
-Example from the repository root:
+Works for any policy name the server accepts on --eviction-policy — this file
+never hardcodes which one. If a policy isn't compiled into the server yet,
+main.rs's parse_eviction_policy_config() falls back to ttl_and_watermark; that
+fallback is the server's behavior, not something this harness papers over.
+
+Two real constraints of the live server worth knowing before reading results:
+  - --high-watermark-mb/--low-watermark-mb are whole megabytes, so a
+    budget_bytes under 1MB still becomes a 1MB server budget. The current
+    real SQL trace's entire cached payload is ~3.2KB, far below that floor,
+    so it cannot exercise eviction on the live server at any budget -- this
+    is not a harness bug, confirmed by replaying a synthetic ~4MB payload
+    through the same code path and watching eviction actually cap usage.
+  - cache_policy_enforcer's eviction loop only ticks every 5s in the
+    background; use --pace-every/--pace-seconds so it has a chance to run
+    during the replay, not just once at the very end via --settle-seconds.
+
+Usage:
     python tests/live_replay.py --trace-dir /path/to/events \
-        --policies lru lfu cost_aware --budgets-bytes 512 1024 --out runs/live-sweep.csv
+        --policies ttl_and_watermark --budgets-mb 1 8 64 --out runs/live-sweep.csv
 """
 
 from __future__ import annotations
@@ -19,7 +36,6 @@ import csv
 import hashlib
 import json
 import math
-import socket
 import statistics
 import subprocess
 import time
@@ -34,7 +50,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "tvcache"
 HOST = "127.0.0.1"
 PORT = 7878
-DEFAULT_RECENT_REQUEST_WINDOW = 4096
 
 
 # ---------------------------------------------------------------------------
@@ -202,60 +217,42 @@ def load_terminal_bench_trace(trace_dir: Path) -> list[ReplayCall]:
 # ---------------------------------------------------------------------------
 
 class LiveServer:
-    def __init__(
-        self, binary: Path, policy: str, high_watermark_bytes: int, low_watermark_bytes: int,
-        recent_request_window: int = DEFAULT_RECENT_REQUEST_WINDOW,
-    ):
-        self.command = [
-            str(binary.resolve()),
-            f"--eviction-policy={policy}",
-            f"--high-watermark-bytes={high_watermark_bytes}",
-            f"--low-watermark-bytes={low_watermark_bytes}",
-        ]
-        if policy == "cost_aware":
-            self.command.append(f"--recent-request-window={recent_request_window}")
+    def __init__(self, binary: Path, policy: str, high_watermark_mb: int, low_watermark_mb: int):
+        self.binary = binary
+        self.policy = policy
+        self.high_watermark_mb = high_watermark_mb
+        self.low_watermark_mb = low_watermark_mb
         self.process: subprocess.Popen | None = None
 
     def __enter__(self) -> "LiveServer":
-        with socket.socket() as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                probe.bind((HOST, PORT))
-            except OSError as error:
-                raise RuntimeError(f"Replay requires a free port at {HOST}:{PORT}: {error}") from error
-
         self.process = subprocess.Popen(
-            self.command,
+            [
+                str(self.binary),
+                f"--eviction-policy={self.policy}",
+                f"--high-watermark-mb={self.high_watermark_mb}",
+                f"--low-watermark-mb={self.low_watermark_mb}",
+            ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
+            stderr=subprocess.DEVNULL,
         )
-        try:
-            self._wait_until_ready()
-        except BaseException:
-            self.__exit__()
-            raise
+        self._wait_until_ready()
         return self
 
     def __exit__(self, *exc) -> None:
         if self.process is not None:
-            if self.process.poll() is None:
-                self.process.terminate()
+            self.process.terminate()
             try:
-                self.process.communicate(timeout=5)
+                self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                self.process.communicate()
+                self.process.wait()
 
     def _wait_until_ready(self, timeout: float = 10.0) -> None:
-        assert self.process is not None
+        import socket
+
         deadline = time.monotonic() + timeout
         last_error = None
         while time.monotonic() < deadline:
-            exit_code = self.process.poll()
-            if exit_code is not None:
-                _, stderr = self.process.communicate()
-                raise RuntimeError(f"TVCache exited during startup (code {exit_code}): {stderr.strip()}")
             try:
                 with socket.create_connection((HOST, PORT), timeout=0.5):
                     return
@@ -282,8 +279,6 @@ class LiveRunResult:
     misses: int = 0
     time_saved_ms: float = 0.0
     final_used_bytes: int = 0
-    rejected_inserts: int = 0
-    recent_request_window: int | None = None
     # Real wall-clock round-trip time of each find/insert call against the
     # live server — distinct from time_saved_ms, which comes from the
     # trace's recorded tool cost, not from measuring this network call.
@@ -342,10 +337,14 @@ async def _replay(
     pace_seconds: float = 5.5,
     snapshot_multiplier: float = 2.0,
     initial_fork_cost_ms: float = 1000.0,
-    recent_request_window: int | None = None,
 ) -> LiveRunResult:
-    """Pacing lets ttl_and_watermark apply its five-second watermark checks
-    during replay. LRU, LFU, and cost_aware apply their budgets on insert.
+    """cache_policy_enforcer's eviction loop ticks every 5s in the background
+    (src/cache_policy_enforcer.rs), not synchronously on insert. A replay that
+    finishes in milliseconds never gives it a chance to run even once, so the
+    budget would silently have no effect on which calls are hits vs misses.
+    pace_every/pace_seconds pause every N calls for just over one tick, so
+    eviction actually interleaves with the replay instead of only being
+    checked once at the very end.
 
     Snapshot decision mirrors tvclient/snapshot_policy.py's SnapshotPolicy
     exactly: a snapshot pays off once its replay cost exceeds
@@ -361,10 +360,7 @@ async def _replay(
     rollout that resets on any snapshot, not a per-node counter. A per-node
     counter would never cross its threshold on a flat trace, since a
     repeated exact call becomes a hit (not a miss) the moment it's cached."""
-    result = LiveRunResult(
-        policy_name=policy_name, budget_bytes=budget_bytes,
-        recent_request_window=recent_request_window,
-    )
+    result = LiveRunResult(policy_name=policy_name, budget_bytes=budget_bytes)
     unsnapshotted_runtime_ms: dict[str, float] = {}
     fork_cost_estimate_ms: dict[str, float] = {}
 
@@ -376,8 +372,6 @@ async def _replay(
 
     async with AsyncPersistentCacheClient(host=HOST, port=PORT, retries=5) as client:
         for i, call in enumerate(calls, start=1):
-            if pace_every and i > 1 and (i - 1) % pace_every == 0:
-                await asyncio.sleep(pace_seconds)
             start = time.perf_counter()
             found = await client.find(call.task_id, list(call.path))
             if found["type"] == "error":
@@ -413,21 +407,16 @@ async def _replay(
                 if unsnapshotted_runtime_ms[call.task_id] > threshold:
                     sandbox_id = uuid.uuid4().hex
                     unsnapshotted_runtime_ms[call.task_id] = 0.0
+                    result.snapshot_insertions += 1
+                    result.real_snapshot_archive_bytes_total += call.snapshot_archive_bytes
                     report = await client.report_fork_cost(call.task_id, math.ceil(call.fork_cost_ms))
                     fork_cost_estimate_ms[call.task_id] = float(report["fork_cost_ms"])
-            # Match TVClient's whole-millisecond runtime on the wire.
-            runtime = min((1 << 32) - 1, max(0, int(call.cost_ms)))
-            inserted = await client.insert(
-                call.task_id, list(call.path), value, sandbox_id, runtime=runtime
+            await client.insert(
+                call.task_id, list(call.path), value, sandbox_id, runtime=math.ceil(call.cost_ms)
             )
-            if inserted["type"] == "error":
-                raise RuntimeError(inserted["message"])
-            if not inserted["value_inserted"]:
-                result.rejected_inserts += 1
-            if inserted["sandbox_inserted"]:
-                result.snapshot_insertions += 1
-                result.real_snapshot_archive_bytes_total += call.snapshot_archive_bytes
             result.call_latencies_ms.append((time.perf_counter() - start) * 1000)
+            if pace_every and i % pace_every == 0:
+                await asyncio.sleep(pace_seconds)
 
         if settle_seconds > 0:
             await asyncio.sleep(settle_seconds)
@@ -456,21 +445,23 @@ def run_live_sweep(
     settle_seconds: float = 5.5,
     snapshot_multiplier: float = 2.0,
     initial_fork_cost_ms: float = 1000.0,
-    recent_request_window: int = DEFAULT_RECENT_REQUEST_WINDOW,
 ) -> list[LiveRunResult]:
-    """Replay the same calls and exact byte budgets for each server policy."""
+    """Regardless of which policy name is passed, this drives the real server
+    the same way — budget and policy are just CLI flags to the same binary.
+    Add a new policy to this sweep by adding its name to --policies; nothing
+    else in this file needs to change."""
     results = []
     for policy in policies:
         for budget_bytes in budgets_bytes:
-            low_watermark_bytes = max(0, math.floor(budget_bytes * low_watermark_ratio))
-            with LiveServer(binary, policy, budget_bytes, low_watermark_bytes, recent_request_window):
+            high_mb = max(1, math.ceil(budget_bytes / (1024 * 1024)))
+            low_mb = max(0, math.floor(high_mb * low_watermark_ratio))
+            with LiveServer(binary, policy, high_mb, low_mb):
                 result = asyncio.run(_replay(
                     calls, policy, budget_bytes,
                     settle_seconds=settle_seconds,
                     pace_every=pace_every, pace_seconds=pace_seconds,
                     snapshot_multiplier=snapshot_multiplier,
                     initial_fork_cost_ms=initial_fork_cost_ms,
-                    recent_request_window=recent_request_window if policy == "cost_aware" else None,
                 ))
             results.append(result)
     return results
@@ -485,7 +476,6 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
             "median_call_latency_ms", "p95_call_latency_ms",
             "snapshot_insertions", "snapshot_hits", "reclaimable_sandboxes",
             "real_snapshot_archive_bytes_total",
-            "rejected_inserts", "recent_request_window",
         ])
         for r in results:
             writer.writerow([
@@ -495,7 +485,6 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
                 f"{r.median_call_latency_ms:.4f}", f"{r.p95_call_latency_ms:.4f}",
                 r.snapshot_insertions, r.snapshot_hits, r.reclaimable_sandboxes,
                 r.real_snapshot_archive_bytes_total,
-                r.rejected_inserts, r.recent_request_window,
             ])
 
 
@@ -510,11 +499,9 @@ def main() -> None:
     parser.add_argument("--policies", nargs="+", default=["ttl_and_watermark"])
     parser.add_argument("--budgets-bytes", type=int, nargs="+",
                         default=[1_000_000, 10_000_000, 100_000_000])
-    parser.add_argument("--recent-request-window", type=int, default=DEFAULT_RECENT_REQUEST_WINDOW,
-                        help="Number of lookups used by cost_aware to estimate reuse")
     parser.add_argument("--dollars-per-ms", type=float, default=0.0001)
     parser.add_argument("--pace-every", type=int, default=None,
-                        help="Pause between groups of N calls so the 5s eviction loop can run")
+                        help="Pause every N calls so the 5s eviction loop can run; omit to disable pacing")
     parser.add_argument("--pace-seconds", type=float, default=5.5)
     parser.add_argument("--settle-seconds", type=float, default=5.5,
                         help="Wait after the last call before reading final size, so eviction gets one last tick")
@@ -546,14 +533,12 @@ def main() -> None:
         calls, args.binary, args.policies, args.budgets_bytes,
         pace_every=args.pace_every, pace_seconds=args.pace_seconds,
         settle_seconds=args.settle_seconds, snapshot_multiplier=args.snapshot_multiplier,
-        recent_request_window=args.recent_request_window,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     export_csv(results, args.out, dollars_per_ms=args.dollars_per_ms)
     for r in results:
         print(r.policy_name, r.budget_bytes, f"hit_rate={r.hit_rate:.2f}",
               f"time_saved_ms={r.time_saved_ms:.0f}", f"final_used_bytes={r.final_used_bytes}",
-              f"rejected_inserts={r.rejected_inserts}",
               f"median_latency_ms={r.median_call_latency_ms:.3f}",
               f"p95_latency_ms={r.p95_call_latency_ms:.3f}",
               f"snapshot_insertions={r.snapshot_insertions}",

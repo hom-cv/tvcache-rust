@@ -81,8 +81,6 @@ fn parse_args() -> io::Result<(EvictionPolicyConfig, Option<PathBuf>)> {
         } else if let Some(value) = arg.strip_prefix("--high-watermark-mb=") {
             config.high_watermark_bytes =
                 u64::from(value.parse::<u32>().map_err(invalid_arg)?) * 1024 * 1024;
-        } else if let Some(value) = arg.strip_prefix("--low-watermark-bytes=") {
-            config.low_watermark_bytes = value.parse().map_err(invalid_arg)?;
         } else if let Some(value) = arg.strip_prefix("--low-watermark-mb=") {
             config.low_watermark_bytes =
                 u64::from(value.parse::<u32>().map_err(invalid_arg)?) * 1024 * 1024;
@@ -91,7 +89,7 @@ fn parse_args() -> io::Result<(EvictionPolicyConfig, Option<PathBuf>)> {
         } else if let Some(value) = arg.strip_prefix("--simulate=") {
             simulation = Some(PathBuf::from(value));
         } else if arg == "--help" || arg == "-h" {
-            println!("Usage: tvcache [--eviction-policy=ttl_and_watermark|lru|lfu|cost_aware|none] [--high-watermark-mb=N | --high-watermark-bytes=N] [--low-watermark-mb=N | --low-watermark-bytes=N] [--recent-request-window=N] [--simulate=FILE.jsonl]");
+            println!("Usage: tvcache [--eviction-policy=ttl_and_watermark|lru|lfu|cost_aware|none] [--high-watermark-mb=N | --high-watermark-bytes=N] [--low-watermark-mb=N] [--recent-request-window=N] [--simulate=FILE.jsonl]");
             std::process::exit(0);
         } else {
             return Err(invalid_arg(format!("unknown argument {arg:?}. See --help")));

@@ -111,19 +111,20 @@ cargo run --release -- --eviction-policy=lru --high-watermark-mb=64
 ### Live trace replay
 
 From the repository root, build the current branch and run the live replay
-harness. It starts a fresh server for each policy and exact byte budget.
+harness. It starts a fresh server for each policy and budget. The harness
+rounds budgets up to whole MiB, with a 1 MiB minimum.
 
 ```bash
 cargo build --release
 python3 tests/live_replay.py --calls-jsonl /path/to/spider-replay/calls.jsonl \
-    --policies lru lfu cost_aware --budgets-bytes 512 1024 4096 \
+    --policies lru lfu cost_aware --budgets-bytes 1048576 4194304 \
     --settle-seconds 0 --out runs/live-sweep.csv
 ```
 
 Use `--trace-dir` for raw Spider events or `--terminal-bench-dir` for
-Terminal-Bench events. The report includes rejected inserts, tool time avoided
-based on recorded call durations, and measured round-trip latency. Use
-`--recent-request-window` to set the cost-aware policy's request window.
+Terminal-Bench events. The report includes tool time avoided based on recorded
+call durations and measured round-trip latency. The harness uses the server's
+default request window for `cost_aware`.
 For `ttl_and_watermark`, enable pacing with `--pace-every` and
 `--pace-seconds` so the five-second timer can run during replay. Keep port
 7878 free for the servers the harness starts.
@@ -131,7 +132,8 @@ For `ttl_and_watermark`, enable pacing with `--pace-every` and
 ### In-process CPU replay
 
 The same executable can replay ordered JSONL calls without opening a network
-socket. Each line contains a `task_id`, a `path` of cache keys, the exact `value`
+socket and accepts exact byte budgets for small fixtures. Each line contains a
+`task_id`, a `path` of cache keys, the exact `value`
 that would be inserted on a miss, and uncached `runtime_ms`. Use `null` for a
 call whose result is ineligible for admission. Use a one-element path for
 read-only results with no stateful prefix.
