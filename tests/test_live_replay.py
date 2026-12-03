@@ -20,6 +20,7 @@ from live_replay import (
     ReplayCall,
     export_csv,
     load_calls_jsonl,
+    load_terminal_bench_trace,
     run_live_sweep,
 )
 
@@ -62,9 +63,9 @@ def test_load_calls_jsonl_filters_direct_mode():
 
 def test_repeated_call_is_a_hit_against_the_real_server():
     calls = [
-        ReplayCall(task_id="t", key="k1", cost_ms=10.0, result={"ok": True}),
-        ReplayCall(task_id="t", key="k1", cost_ms=10.0, result={"ok": True}),
-        ReplayCall(task_id="t", key="k2", cost_ms=5.0, result={"ok": True}),
+        ReplayCall(task_id="t", path=("k1",), cost_ms=10.0, result={"ok": True}),
+        ReplayCall(task_id="t", path=("k1",), cost_ms=10.0, result={"ok": True}),
+        ReplayCall(task_id="t", path=("k2",), cost_ms=5.0, result={"ok": True}),
     ]
     results = run_live_sweep(
         calls, BINARY, ["ttl_and_watermark"], budgets_bytes=[100_000_000],
@@ -83,7 +84,7 @@ def test_budget_actually_constrains_real_server_memory():
     # Large unique payloads so the budget difference is unambiguous, matching
     # the manual verification already done: ~100KB x 40 unique entries.
     calls = [
-        ReplayCall(task_id="synthetic", key=f"key-{i}", cost_ms=50.0,
+        ReplayCall(task_id="synthetic", path=(f"key-{i}",), cost_ms=50.0,
                    result={"ok": True, "rows": [["x" * 1000]] * 100})
         for i in range(40)
     ]
@@ -107,7 +108,7 @@ def test_snapshot_is_created_after_threshold_and_then_hit():
     # initial_fork_cost_ms=10 and the default snapshot_multiplier=2.0, the
     # threshold is 20ms -- a single 50ms call already crosses it.
     calls = [
-        ReplayCall(task_id="snap-task", key=f"k{i}", cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
+        ReplayCall(task_id="snap-task", path=(f"k{i}",), cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
         for i in range(4)
     ]
     results = run_live_sweep(
@@ -124,7 +125,7 @@ def test_no_snapshot_attempted_when_fork_cost_is_zero():
     # snapshotting entirely -- this is the honest behavior for data with no
     # real fork-cost signal, not an oversight.
     calls = [
-        ReplayCall(task_id="no-snap-task", key="k1", cost_ms=1000.0, result={"ok": True})
+        ReplayCall(task_id="no-snap-task", path=("k1",), cost_ms=1000.0, result={"ok": True})
         for _ in range(10)
     ]
     results = run_live_sweep(
@@ -144,10 +145,10 @@ def test_fork_cost_ema_is_shared_across_tasks_independently():
     # (src/tcg/tool_call_graph.rs), so both should independently cross their
     # own threshold and produce snapshots.
     calls = [
-        ReplayCall(task_id="task-a", key=f"a{i}", cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
+        ReplayCall(task_id="task-a", path=(f"a{i}",), cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
         for i in range(4)
     ] + [
-        ReplayCall(task_id="task-b", key=f"b{i}", cost_ms=50.0, result={"ok": True}, fork_cost_ms=5.0)
+        ReplayCall(task_id="task-b", path=(f"b{i}",), cost_ms=50.0, result={"ok": True}, fork_cost_ms=5.0)
         for i in range(4)
     ]
     results = run_live_sweep(
@@ -159,8 +160,49 @@ def test_fork_cost_ema_is_shared_across_tasks_independently():
     print("PASS test_fork_cost_ema_is_shared_across_tasks_independently")
 
 
+def test_load_terminal_bench_trace_builds_shared_and_diverging_paths():
+    # Two trajectories of the same task: call 0 identical prefix on both
+    # (shared), call 1 diverges. Plus one non-state_mutating call on
+    # trajectory A that must not extend its running path, and one
+    # snapshot_probe attached to trajectory A's call 0 only.
+    events = [
+        {"event": "trajectory_start", "timestamp_ns": 1, "task_id": "t", "trajectory_id": "a", "root_id": "root"},
+        {"event": "trajectory_start", "timestamp_ns": 2, "task_id": "t", "trajectory_id": "b", "root_id": "root"},
+        {"event": "tool_call", "timestamp_ns": 10, "task_id": "t", "trajectory_id": "a",
+         "prefix_id": "shared-0", "state_mutating": True, "execution_ms": 5.0, "result": {"ok": True}},
+        {"event": "tool_call", "timestamp_ns": 11, "task_id": "t", "trajectory_id": "b",
+         "prefix_id": "shared-0", "state_mutating": True, "execution_ms": 5.0, "result": {"ok": True}},
+        {"event": "snapshot_probe", "timestamp_ns": 12, "trajectory_id": "a", "prefix_id": "shared-0",
+         "snapshot_create_ms": 999.0, "snapshot_archive_bytes": 12345},
+        {"event": "tool_call", "timestamp_ns": 13, "task_id": "t", "trajectory_id": "a",
+         "prefix_id": "a-only", "state_mutating": False, "execution_ms": 1.0, "result": {"ok": True}},
+        {"event": "tool_call", "timestamp_ns": 14, "task_id": "t", "trajectory_id": "a",
+         "prefix_id": "diverge-a", "state_mutating": True, "execution_ms": 2.0, "result": {"ok": True}},
+        {"event": "tool_call", "timestamp_ns": 15, "task_id": "t", "trajectory_id": "b",
+         "prefix_id": "diverge-b", "state_mutating": True, "execution_ms": 3.0, "result": {"ok": True}},
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_dir = Path(tmp)
+        (trace_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n")
+        calls = load_terminal_bench_trace(trace_dir)
+
+    assert len(calls) == 5
+    a0, b0, a_stateless, a1, _b1 = calls
+
+    assert a0.path == ("shared-0",)
+    assert b0.path == ("shared-0",), "two trajectories of the same task should share this prefix"
+    assert a0.fork_cost_ms == 999.0 and a0.snapshot_archive_bytes == 12345
+    assert b0.fork_cost_ms == 0.0, "no probe was recorded for trajectory b's call"
+
+    # a_stateless must be looked up at path_so_far + its own key...
+    assert a_stateless.path == ("shared-0", "a-only")
+    # ...but must NOT extend the running path for the next call on trajectory a.
+    assert a1.path == ("shared-0", "diverge-a"), "stateless call must not persist into the chain"
+    print("PASS test_load_terminal_bench_trace_builds_shared_and_diverging_paths")
+
+
 def test_export_csv_has_expected_shape(tmp_path=None):
-    calls = [ReplayCall(task_id="t", key="k", cost_ms=1.0, result={"ok": True})]
+    calls = [ReplayCall(task_id="t", path=("k",), cost_ms=1.0, result={"ok": True})]
     results = run_live_sweep(calls, BINARY, ["ttl_and_watermark"], budgets_bytes=[1_000_000],
                              pace_every=None, settle_seconds=0.2)
     with tempfile.TemporaryDirectory() as tmp:
@@ -187,5 +229,6 @@ if __name__ == "__main__":
     test_snapshot_is_created_after_threshold_and_then_hit()
     test_no_snapshot_attempted_when_fork_cost_is_zero()
     test_fork_cost_ema_is_shared_across_tasks_independently()
+    test_load_terminal_bench_trace_builds_shared_and_diverging_paths()
     test_export_csv_has_expected_shape()
     print("All live_replay tests passed")

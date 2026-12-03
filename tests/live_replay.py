@@ -53,23 +53,35 @@ PORT = 7878
 
 
 # ---------------------------------------------------------------------------
-# Trace loading — same event schema and key convention as
-# verl-spider/spider_trace/cache.py's SQLCacheSession, kept self-contained
-# here since this harness lives in a different repo with its own environment.
+# Trace loading — a single normalized ReplayCall shape that every adapter
+# (SQL, calls.jsonl, terminal-bench) funnels into, so _replay() never needs
+# to know which trace source produced a call.
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class ReplayCall:
     task_id: str
-    key: str
+    # Full sequence of keys from root to this call, same contract as the
+    # real server's Insert/Find path: Vec<String>. The SQL loaders below
+    # produce single-element paths (every call is a stateless read, so depth
+    # never exceeds 1); the terminal-bench loader produces real multi-element
+    # paths, since its calls are state-mutating and build on each other.
+    path: tuple[str, ...]
     cost_ms: float
     result: Any
     # Cost to snapshot/restore a sandbox at this call, if one existed. 0.0
-    # means "don't attempt snapshotting for this call" -- the real SQL trace
-    # has no such data (every call is a stateless SQL read with nothing to
-    # snapshot), so this stays 0.0 unless a loader or --fork-cost-multiplier
-    # synthesizes it. See load_calls_jsonl's fork_cost_multiplier argument.
+    # means "don't attempt snapshotting for this call" -- the SQL trace has
+    # no such data (every call is a stateless read with nothing to
+    # snapshot), so this stays 0.0 there unless --fork-cost-multiplier
+    # synthesizes it. The terminal-bench loader below attaches real measured
+    # snapshot_create_ms where a snapshot_probe event exists for that call.
     fork_cost_ms: float = 0.0
+    # Real archive size of a snapshot measured at this call, if any (0 = no
+    # probe here). Informational only -- the server's own size accounting
+    # tracks just the sandbox_id handle string, not real snapshot payload
+    # size, so this never feeds budget_bytes; it's reported for the cost
+    # model, not enforced by the live server.
+    snapshot_archive_bytes: int = 0
 
 
 def _key(parameters: dict) -> str:
@@ -101,7 +113,7 @@ def load_trace(trace_dir: Path, fork_cost_multiplier: float = 0.0) -> list[Repla
     return [
         ReplayCall(
             task_id=f"spider-sql:{r.get('db_id', 'unknown')}",
-            key=_key(r["arguments"]),
+            path=(_key(r["arguments"]),),
             cost_ms=r.get("execution_ms", 0.0),
             result=r.get("result"),
             fork_cost_ms=r.get("execution_ms", 0.0) * fork_cost_multiplier,
@@ -129,13 +141,75 @@ def load_calls_jsonl(
     return [
         ReplayCall(
             task_id="spider-sql:replay",
-            key=_key(r["arguments"]),
+            path=(_key(r["arguments"]),),
             cost_ms=r["elapsed_ms"],
             result=r.get("result"),
             fork_cost_ms=r["elapsed_ms"] * fork_cost_multiplier,
         )
         for r in records
     ]
+
+
+def load_terminal_bench_trace(trace_dir: Path) -> list[ReplayCall]:
+    """Loads a terminal-bench style trace: trace_dir/events.jsonl with
+    trajectory_start/tool_call/snapshot_probe/verification/trajectory_end
+    events (schema_version 1, as produced for the 2026-12-03 terminal-bench
+    pilot/reference runs).
+
+    Unlike the SQL traces, these calls are real and state-mutating, and the
+    trace already tells us exactly how to build the path: each tool_call's
+    prefix_id is a rolling hash of the state-mutating chain so far
+    (parent_prefix_id -> prefix_id), and state_mutating indicates whether a
+    call extends that chain or is just looked up against it (per TVCache's
+    own path contract: "stateless calls are looked up against this prefix
+    but never extend it"). task_id is the real task name, not scoped to one
+    trajectory -- trajectories of the same task share a root_id in this
+    trace, which is exactly why two rollouts of the same task can share
+    cached prefix nodes.
+
+    fork_cost_ms/snapshot_archive_bytes come from a matching snapshot_probe
+    (same trajectory_id and prefix_id) if one exists for that call -- real
+    measured snapshot create cost and archive size, not synthesized. Caveat
+    carried over from this trace's own analysis: snapshot probes in the
+    reference run were measured after each trajectory's edit diverges from
+    its sibling, not at the actually-shared prefix nodes, so the attached
+    fork cost is representative of this app's snapshot cost, not proof that
+    the shared prefix itself was ever snapshotted in reality."""
+    events = [json.loads(line) for line in (trace_dir / "events.jsonl").read_text().splitlines() if line.strip()]
+
+    # task_id (not trajectory_id or root_id) is what scopes the cache tree on
+    # the real server, and trajectories of the same task share root_id in
+    # this trace -- that's what makes the shared prefix below a real hit,
+    # not something this loader has to arrange itself.
+    snapshot_probes = {
+        (e["trajectory_id"], e["prefix_id"]): e for e in events if e["event"] == "snapshot_probe"
+    }
+
+    tool_calls = [e for e in events if e["event"] == "tool_call"]
+    tool_calls.sort(key=lambda e: e["timestamp_ns"])
+
+    running_path: dict[str, list[str]] = {}
+    calls = []
+    for e in tool_calls:
+        trajectory_id = e["trajectory_id"]
+        path_so_far = running_path.setdefault(trajectory_id, [])
+        node_path = tuple(path_so_far) + (e["prefix_id"],)
+        if e.get("state_mutating"):
+            path_so_far.append(e["prefix_id"])
+
+        probe = snapshot_probes.get((trajectory_id, e["prefix_id"]))
+        fork_cost_ms = probe["snapshot_create_ms"] if probe else 0.0
+        snapshot_archive_bytes = probe["snapshot_archive_bytes"] if probe else 0
+
+        calls.append(ReplayCall(
+            task_id=e["task_id"],
+            path=node_path,
+            cost_ms=e["execution_ms"],
+            result=e.get("result"),
+            fork_cost_ms=fork_cost_ms,
+            snapshot_archive_bytes=snapshot_archive_bytes,
+        ))
+    return calls
 
 
 # ---------------------------------------------------------------------------
@@ -213,9 +287,22 @@ class LiveRunResult:
     # was created (insert with sandbox_id), a find returned one via
     # longest-prefix match (snapshot_id is not None), and sandboxes the
     # server reports as zero-ref and reclaimable after replay.
+    #
+    # Caveat: this harness replays every call as an independent find+insert,
+    # not "fork once, then execute the rest of the rollout live in that
+    # sandbox." So once a snapshot exists at some node, every later call in
+    # the same trajectory that walks past it also counts as a snapshot_hit
+    # here, even though a real client would only fork once and wouldn't
+    # re-query the cache for steps it's already executing locally. Don't
+    # read snapshot_hits as "number of times forking actually happened."
     snapshot_insertions: int = 0
     snapshot_hits: int = 0
     reclaimable_sandboxes: int = 0
+    # Sum of real measured snapshot_archive_bytes for every snapshot this
+    # run actually decided to take. Informational cost-model number -- the
+    # server's own size accounting only tracks the sandbox_id handle
+    # string, not this, so it never affects budget enforcement.
+    real_snapshot_archive_bytes_total: int = 0
 
     @property
     def hit_rate(self) -> float:
@@ -286,7 +373,7 @@ async def _replay(
     async with AsyncPersistentCacheClient(host=HOST, port=PORT, retries=5) as client:
         for i, call in enumerate(calls, start=1):
             start = time.perf_counter()
-            found = await client.find(call.task_id, [call.key])
+            found = await client.find(call.task_id, list(call.path))
             if found["type"] == "error":
                 raise RuntimeError(found["message"])
 
@@ -304,20 +391,29 @@ async def _replay(
                 continue
 
             result.misses += 1
-            value = json.dumps({"key": call.key, "task_id": call.task_id, "result": call.result})
+            value = json.dumps({"path": call.path, "task_id": call.task_id, "result": call.result})
             sandbox_id = None
+            # Accumulate on every miss, not just ones with a measured fork
+            # cost -- the accumulator represents "cost since the last
+            # snapshot," which every executed call contributes to. Whether
+            # a snapshot is actually *taken* still requires a real
+            # fork_cost_ms at this specific call (no synthesizing one for
+            # calls the trace never probed).
+            unsnapshotted_runtime_ms[call.task_id] = (
+                unsnapshotted_runtime_ms.get(call.task_id, 0.0) + call.cost_ms
+            )
             if call.fork_cost_ms > 0:
-                unsnapshotted_runtime_ms[call.task_id] = (
-                    unsnapshotted_runtime_ms.get(call.task_id, 0.0) + call.cost_ms
-                )
                 threshold = snapshot_multiplier * await fork_cost_estimate(call.task_id)
                 if unsnapshotted_runtime_ms[call.task_id] > threshold:
                     sandbox_id = uuid.uuid4().hex
                     unsnapshotted_runtime_ms[call.task_id] = 0.0
                     result.snapshot_insertions += 1
+                    result.real_snapshot_archive_bytes_total += call.snapshot_archive_bytes
                     report = await client.report_fork_cost(call.task_id, math.ceil(call.fork_cost_ms))
                     fork_cost_estimate_ms[call.task_id] = float(report["fork_cost_ms"])
-            await client.insert(call.task_id, [call.key], value, sandbox_id, runtime=math.ceil(call.cost_ms))
+            await client.insert(
+                call.task_id, list(call.path), value, sandbox_id, runtime=math.ceil(call.cost_ms)
+            )
             result.call_latencies_ms.append((time.perf_counter() - start) * 1000)
             if pace_every and i % pace_every == 0:
                 await asyncio.sleep(pace_seconds)
@@ -379,6 +475,7 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
             "time_saved_ms", "dollar_saved", "final_used_bytes",
             "median_call_latency_ms", "p95_call_latency_ms",
             "snapshot_insertions", "snapshot_hits", "reclaimable_sandboxes",
+            "real_snapshot_archive_bytes_total",
         ])
         for r in results:
             writer.writerow([
@@ -387,6 +484,7 @@ def export_csv(results: list[LiveRunResult], path: Path, dollars_per_ms: float =
                 f"{r.dollar_saved(dollars_per_ms):.4f}", r.final_used_bytes,
                 f"{r.median_call_latency_ms:.4f}", f"{r.p95_call_latency_ms:.4f}",
                 r.snapshot_insertions, r.snapshot_hits, r.reclaimable_sandboxes,
+                r.real_snapshot_archive_bytes_total,
             ])
 
 
@@ -394,6 +492,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace-dir", type=Path, help="Directory of raw events-*.jsonl rollout traces")
     parser.add_argument("--calls-jsonl", type=Path, help="A replay_cache.py calls.jsonl file (direct-mode rows used)")
+    parser.add_argument("--terminal-bench-dir", type=Path,
+                        help="Directory containing a terminal-bench events.jsonl (trajectory_start/tool_call/"
+                             "snapshot_probe schema)")
     parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
     parser.add_argument("--policies", nargs="+", default=["ttl_and_watermark"])
     parser.add_argument("--budgets-bytes", type=int, nargs="+",
@@ -415,14 +516,16 @@ def main() -> None:
 
     if not args.binary.exists():
         raise SystemExit(f"Server binary not found at {args.binary}; run `cargo build --release` first")
-    if bool(args.trace_dir) == bool(args.calls_jsonl):
-        raise SystemExit("Pass exactly one of --trace-dir or --calls-jsonl")
+    sources = [args.trace_dir, args.calls_jsonl, args.terminal_bench_dir]
+    if sum(bool(s) for s in sources) != 1:
+        raise SystemExit("Pass exactly one of --trace-dir, --calls-jsonl, or --terminal-bench-dir")
 
-    calls = (
-        load_trace(args.trace_dir, fork_cost_multiplier=args.fork_cost_multiplier)
-        if args.trace_dir
-        else load_calls_jsonl(args.calls_jsonl, fork_cost_multiplier=args.fork_cost_multiplier)
-    )
+    if args.trace_dir:
+        calls = load_trace(args.trace_dir, fork_cost_multiplier=args.fork_cost_multiplier)
+    elif args.calls_jsonl:
+        calls = load_calls_jsonl(args.calls_jsonl, fork_cost_multiplier=args.fork_cost_multiplier)
+    else:
+        calls = load_terminal_bench_trace(args.terminal_bench_dir)
     if not calls:
         raise SystemExit("No tool-call events found in the given trace")
 
@@ -440,7 +543,8 @@ def main() -> None:
               f"p95_latency_ms={r.p95_call_latency_ms:.3f}",
               f"snapshot_insertions={r.snapshot_insertions}",
               f"snapshot_hits={r.snapshot_hits}",
-              f"reclaimable_sandboxes={r.reclaimable_sandboxes}")
+              f"reclaimable_sandboxes={r.reclaimable_sandboxes}",
+              f"real_snapshot_archive_bytes_total={r.real_snapshot_archive_bytes_total}")
     print(f"Wrote {args.out}")
 
 
