@@ -164,6 +164,10 @@ each insert. The live server checks it on its five-second timer.
 Policy rankings live in separate files under `src/eviction/`. Add a policy name
 and its ranking there to make it available to both entry points.
 
+For terminal traces, the [plotting workflow](analysis/pilot/README.md) saves
+replay measurements and draws policy comparisons, call graphs, and sandbox
+activity from them.
+
 ## Wire protocol
 
 Binary, length-prefixed framing (`src/protocol_primitives.rs`). Each request
