@@ -22,7 +22,8 @@ BINARY = REPO / "target/release/tvcache"
 sys.path.insert(0, str(REPO / "tests"))
 from live_replay import AsyncPersistentCacheClient, HOST, PORT, _replay, load_terminal_bench_trace
 
-POLICIES = ("lru", "lfu", "cost_aware")
+TTL_POLICY = "ttl_and_watermark"
+POLICIES = (TTL_POLICY, "lru", "lfu", "cost_aware")
 BUDGETS_KIB = (8, 16, 32, 64)
 TCP_BUDGET_KIB = 16
 TCP_TRIALS = 3
@@ -107,6 +108,12 @@ def in_process(calls, budgets):
         }) + "\n" for call in calls))
         results = []
         for budget in budgets:
+            # The uncached pilot executed every call without going through a cache.
+            results.append({
+                "policy": "no_cache", "budget_bytes": budget * 1024,
+                "hits": 0, "misses": len(calls), "hit_rate": 0.0,
+                "tool_time_saved_ms": 0, "peak_cache_bytes": 0, "rejected_inserts": 0,
+            })
             for policy in POLICIES:
                 row = json.loads(subprocess.check_output([
                     str(BINARY), f"--simulate={trace}", f"--eviction-policy={policy}",
@@ -181,13 +188,16 @@ def measure_tcp(calls, cpu, budget_kib, trials):
         for policy in POLICIES[offset:] + POLICIES[:offset]:
             with start_server(policy, size):
                 result, resident = asyncio.run(tcp_replay(calls, policy, size))
-            assert result.hits == baseline[policy]["hits"] and result.misses == baseline[policy]["misses"]
-            assert result.final_used_bytes <= size and result.snapshot_insertions == result.snapshot_hits == 0
-            if policy in final_values:
-                assert final_values[policy] == resident
-            final_values[policy] = resident
+            assert result.hits + result.misses == len(calls)
+            assert result.snapshot_insertions == result.snapshot_hits == 0
+            if policy != TTL_POLICY:
+                # These policies enforce the budget on each insert, matching replay.
+                assert result.hits == baseline[policy]["hits"] and result.misses == baseline[policy]["misses"]
+                assert result.final_used_bytes <= size
+                assert final_values.setdefault(policy, resident) == resident
             measurements.append({
                 "policy": policy, "budget_bytes": size, "trial": trial + 1,
+                "hits": result.hits, "misses": result.misses,
                 "p50_ms": result.median_call_latency_ms, "p95_ms": result.p95_call_latency_ms,
                 "total_request_ms": sum(result.call_latencies_ms),
                 "final_bytes": result.final_used_bytes, "snapshot_insertions": result.snapshot_insertions,

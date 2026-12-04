@@ -11,12 +11,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.patches import FancyBboxPatch, Patch
+from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
 from matplotlib.colors import to_rgb
 import numpy as np
 
 OUTPUT = Path(__file__).resolve().parents[3] / "pilot-policy-figures"
 POLICIES = {
+    "no_cache": ("Bare calls", "#627083"),
+    "ttl_and_watermark": ("TTL/watermark", "#79519A"),
     "lru": ("LRU", "#3562A6"),
     "lfu": ("LFU", "#087D73"),
     "cost_aware": ("Cost-aware", "#B84D25"),
@@ -57,64 +59,92 @@ def panel(axis, title, detail, ylabel):
     axis.set_axisbelow(True)
 
 
+def draw_hits(axis, rows, budgets, policies):
+    panel(axis, "Cache hits and misses", "Each cell shows hits / misses. Darker cells show more hits.", "")
+    axis.grid(False)
+    peak_hits = max(1, max(row["hits"] for row in rows.values()))
+    for i, (policy, (_, color)) in enumerate(policies.items()):
+        for j, budget in enumerate(budgets):
+            row = rows[(budget, policy)]
+            strength = 0.08 + 0.25 * row["hits"] / peak_hits
+            axis.add_patch(Rectangle((j - 0.46, i - 0.39), 0.92, 0.78,
+                                     facecolor=tint(color, strength), edgecolor="none"))
+            axis.text(j, i, f"{row['hits']} / {row['misses']}", ha="center", va="center",
+                      color=INK, fontsize=10, fontweight="bold")
+    axis.set_xticks(range(len(budgets)), [f"{budget / 1024:g} KiB" for budget in budgets])
+    axis.set_yticks(range(len(policies)), [label for label, _ in policies.values()])
+    axis.set_xlim(-0.5, len(budgets) - 0.5)
+    axis.set_ylim(len(policies) - 0.5, -0.5)
+
+
 def draw_comparison(directory, data):
     trace = data["trace"]
     rows = {(row["budget_bytes"], row["policy"]): row for row in data["cpu"]}
     budgets = sorted({key[0] for key in rows})
+    active = {policy: style for policy, style in POLICIES.items() if (budgets[0], policy) in rows}
+    cached = {policy: style for policy, style in active.items() if policy != "no_cache"}
     group_x = np.arange(len(budgets))
-    width = 0.24
+    width = min(0.24, 0.82 / len(cached))
     figure, axes = plt.subplots(2, 2, figsize=(14.8, 9.6))
-    figure.subplots_adjust(left=0.085, right=0.955, bottom=0.14, top=0.79, wspace=0.28, hspace=0.57)
+    figure.subplots_adjust(left=0.123, right=0.955, bottom=0.16, top=0.79, wspace=0.25, hspace=0.57)
     figure.text(0.074, 0.938, "Terminal trace cache policy comparison", fontsize=28, fontweight="bold")
     figure.text(0.076, 0.894,
                 f"Job {trace['slurm_job_id']}  •  {trace['tool_calls']} tool calls  •  "
                 f"{trace['trajectories']} trajectories  •  serial replay",
                 color=MUTED, fontsize=12)
-    figure.legend([Patch(color=color) for _, color in POLICIES.values()],
-                  [label for label, _ in POLICIES.values()], loc="upper left", ncol=3,
+    figure.legend([Patch(color=color) for _, color in active.values()],
+                  [label for label, _ in active.values()], loc="upper left", ncol=len(active),
                   bbox_to_anchor=(0.069, 0.876), frameon=False, handlelength=1.0, columnspacing=1.7)
 
     counts, costs, memory, latency = axes.flat
-    panel(counts, "Cache hits and misses", "Dark bars are hits. Pale bars are misses. Labels show hits / misses.", "Tool calls")
-    panel(costs, "Recorded tool time avoided",
-          f"Exact hits credited with recorded durations  •  {trace['recorded_tool_ms'] / 1000:.2f} s across all calls",
-          "Seconds")
-    panel(memory, "Peak accounted cache size", "Dashed line shows each cache budget.", "KiB")
+    draw_hits(counts, rows, budgets, active)
+    panel(costs, "Tool time remaining", "Estimated from the recorded durations of replay misses.", "Seconds")
+    tcp = data["tcp"]
+    ttl_runs = [row for row in tcp if row["policy"] == "ttl_and_watermark"]
+    memory_detail = "Dashed line shows each cache budget."
+    if ttl_runs:
+        memory_detail = "Dashed line is the budget. Diamond shows TTL at the end of TCP replay."
+    panel(memory, "Peak accounted cache size", memory_detail, "KiB")
+    bare_seconds = trace["recorded_tool_ms"] / 1000
+    bare_color = POLICIES["no_cache"][1]
 
-    for index, (policy, (_, color)) in enumerate(POLICIES.items()):
-        x = group_x + (index - 1) * width
+    for index, (policy, (_, color)) in enumerate(cached.items()):
+        x = group_x + (index - (len(cached) - 1) / 2) * width
         values = [rows[(budget, policy)] for budget in budgets]
-        hits = [row["hits"] for row in values]
-        misses = [row["misses"] for row in values]
-        savings = [row["tool_time_saved_ms"] / 1000 for row in values]
-        counts.bar(x, hits, width * 0.9, color=color, zorder=3)
-        counts.bar(x, misses, width * 0.9, bottom=hits, color=tint(color, 0.18), zorder=2)
-        for position, hit, miss in zip(x, hits, misses):
-            counts.text(position, hit + miss + trace["tool_calls"] * 0.035, f"{hit}/{miss}",
-                        ha="center", fontsize=7.6, fontweight="bold", color=color)
-        costs.bar(x, savings, width * 0.9, color=color)
-        for position, value in zip(x, savings):
-            costs.annotate(f"{value:.1f}", (position, value), xytext=(0, 4), textcoords="offset points",
-                           ha="center", fontsize=8.5, color=color)
+        remaining = [bare_seconds - row["tool_time_saved_ms"] / 1000 for row in values]
+        costs.bar(x, remaining, width * 0.9, color=color)
         memory.bar(x, [row["peak_cache_bytes"] / 1024 for row in values], width * 0.9, color=color)
-    counts.set_ylim(0, trace["tool_calls"] * 1.17)
-    counts.set_yticks(np.linspace(0, trace["tool_calls"], 5).round().astype(int))
-    highest_saving = max(row["tool_time_saved_ms"] for row in rows.values()) / 1000
-    costs.set_ylim(0, max(1.0, highest_saving * 1.20))
+    costs.axhline(bare_seconds, color=bare_color, linestyle="--", linewidth=1.4, zorder=4)
+    costs.annotate(f"Bare calls  {bare_seconds:.2f} s", (0.02, bare_seconds),
+                   xycoords=("axes fraction", "data"), xytext=(0, 4), textcoords="offset points",
+                   fontsize=9.2, color=bare_color)
+    costs.set_ylim(0, max(1, bare_seconds * 1.16))
     memory.plot(group_x, np.asarray(budgets) / 1024, "o--", color=MUTED, linewidth=1.4, markersize=4, zorder=4)
-    memory.set_ylim(0, budgets[-1] / 1024 * 1.13)
-    for axis in (counts, costs, memory):
+    if "no_cache" in active:
+        memory.scatter(group_x, np.zeros(len(budgets)), s=22, color=bare_color, zorder=5, clip_on=False)
+    memory_upper = budgets[-1] / 1024
+    if ttl_runs:
+        live_ttl_bytes = median(row["final_bytes"] for row in ttl_runs)
+        ttl_x = budgets.index(ttl_runs[0]["budget_bytes"]) - (len(cached) - 1) * width / 2
+        ttl_y = live_ttl_bytes / 1024
+        ttl_color = POLICIES["ttl_and_watermark"][1]
+        memory.scatter(ttl_x, ttl_y, marker="D", s=44, color=ttl_color, edgecolor="white", zorder=5)
+        memory.annotate(f"{ttl_y:.1f}", (ttl_x, ttl_y), xytext=(0, 7), textcoords="offset points",
+                        ha="center", fontsize=9, color=ttl_color)
+        memory_upper = max(memory_upper, ttl_y)
+    memory.set_ylim(0, memory_upper * 1.15)
+    for axis in (costs, memory):
         axis.set_xticks(group_x, [f"{budget / 1024:g} KiB" for budget in budgets])
         axis.set_xlim(-0.5, len(budgets) - 0.5)
 
-    tcp = data["tcp"]
     if tcp:
-        trials = len(tcp) // len(POLICIES)
+        measured = {policy: style for policy, style in cached.items() if any(row["policy"] == policy for row in tcp)}
+        trials = len(tcp) // len(measured)
         size = tcp[0]["budget_bytes"] // 1024
         panel(latency, "Cache request latency",
               f"{size} KiB  •  dark median P50, pale median P95  •  range across {trials} runs", "Milliseconds")
         upper = 0
-        for index, (policy, (_, color)) in enumerate(POLICIES.items()):
+        for index, (policy, (_, color)) in enumerate(measured.items()):
             policy_runs = [row for row in tcp if row["policy"] == policy]
             samples = [[row[key] for row in policy_runs] for key in ("p50_ms", "p95_ms")]
             medians = [median(values) for values in samples]
@@ -127,17 +157,20 @@ def draw_comparison(directory, data):
                 latency.annotate(f"{value:.0f}", (position, value), xytext=(5, 4), textcoords="offset points",
                                  ha="left", fontsize=9, color=color)
             upper = max(upper, max(samples[1]))
-        latency.set_xticks(range(len(POLICIES)), [label for label, _ in POLICIES.values()])
-        latency.set_xlim(-0.55, len(POLICIES) - 0.45)
+        latency.set_xticks(range(len(measured)), [label for label, _ in measured.values()], fontsize=10)
+        latency.set_xlim(-0.55, len(measured) - 0.45)
         latency.set_ylim(0, max(1, upper * 1.20))
     else:
         latency.set_axis_off()
         latency.text(0.02, 0.75, "Cache request latency", fontsize=15, fontweight="bold")
         latency.text(0.02, 0.60, "This run collected in-process replay metrics.", color=MUTED)
 
-    figure.text(0.076, 0.079, "Cache latency measures a lookup plus an insert on a miss. Tool durations come from the trace.",
+    figure.text(0.076, 0.085, "TCP latency measures a lookup plus an insert on a miss. Bare calls bypass the cache.",
                 color=MUTED, fontsize=9.5)
-    figure.text(0.076, 0.050,
+    if "ttl_and_watermark" in cached:
+        figure.text(0.076, 0.061, "TTL/watermark checks after each insert in the simulator and every five seconds over TCP.",
+                    color=MUTED, fontsize=9.5)
+    figure.text(0.076, 0.037,
                 f"In the original trace, {trace['overlapping_repeats']} of "
                 f"{trace['tool_calls'] - trace['unique_keys']} repeats started before a matching call finished.",
                 color=MUTED, fontsize=9.5)
@@ -258,21 +291,26 @@ def draw_graph(directory, data):
 
 
 def export_csv(directory, data):
-    extra_fields = ("median_tcp_p50_ms", "median_tcp_p95_ms", "median_tcp_total_request_ms", "tcp_trials")
+    tcp_columns = {
+        "median_tcp_p50_ms": "p50_ms", "median_tcp_p95_ms": "p95_ms",
+        "median_tcp_total_request_ms": "total_request_ms", "median_tcp_hits": "hits",
+        "median_tcp_final_bytes": "final_bytes",
+    }
     fields = ("policy", "budget_bytes", "hits", "misses", "hit_rate", "tool_time_saved_ms",
-              "peak_cache_bytes", "rejected_inserts", *extra_fields)
+              "estimated_tool_time_ms", "peak_cache_bytes", "rejected_inserts", *tcp_columns, "tcp_trials")
     with (directory / "comparison.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for row in data["cpu"]:
+            estimate = round(data["trace"]["recorded_tool_ms"] - row["tool_time_saved_ms"], 3)
+            output = {**row, "estimated_tool_time_ms": estimate}
             matching = [sample for sample in data["tcp"] if
                         (sample["policy"], sample["budget_bytes"]) == (row["policy"], row["budget_bytes"])]
             if matching:
-                extra = dict(zip(extra_fields, [median(sample[key] for sample in matching)
-                             for key in ("p50_ms", "p95_ms", "total_request_ms")] + [len(matching)]))
-                writer.writerow({**row, **extra})
-            else:
-                writer.writerow(row)
+                output.update({column: median(sample[key] for sample in matching)
+                               for column, key in tcp_columns.items() if key in matching[0]})
+                output["tcp_trials"] = len(matching)
+            writer.writerow(output)
 
 
 def render(directory):
