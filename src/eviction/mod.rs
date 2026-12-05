@@ -25,7 +25,8 @@ impl EvictionPolicyName {
         match self {
             Self::Lru => Some(lru::rank),
             Self::Lfu => Some(lfu::rank),
-            Self::None | Self::TtlAndWatermark | Self::CostAware => None,
+            Self::TtlAndWatermark => Some(ttl_and_watermark::rank),
+            Self::None | Self::CostAware => None,
         }
     }
 }
@@ -83,6 +84,7 @@ pub struct EvictionResult {
     pub nodes_removed: u32,
     pub sandboxes_removed: u32,
     pub size_removed_in_bytes: u64,
+    pub snapshot_bytes_removed: u64,
     pub sandbox_ids_removed: Vec<String>,
 }
 
@@ -91,6 +93,7 @@ impl EvictionResult {
         self.nodes_removed += other.nodes_removed;
         self.sandboxes_removed += other.sandboxes_removed;
         self.size_removed_in_bytes += other.size_removed_in_bytes;
+        self.snapshot_bytes_removed += other.snapshot_bytes_removed;
         self.sandbox_ids_removed.extend(other.sandbox_ids_removed);
     }
 }

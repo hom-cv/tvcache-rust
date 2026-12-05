@@ -106,7 +106,9 @@ impl Planner {
     ) -> (u128, u64) {
         let mut total_benefit = 0;
         let mut total_bytes = 0;
-        for (key, child) in &node.children {
+        let mut children: Vec<_> = node.children.iter().collect();
+        children.sort_unstable_by_key(|(key, _)| *key);
+        for (key, child) in children {
             path.push(key);
             let index = self.candidates.len();
             let mut rank = Rank {
@@ -114,7 +116,7 @@ impl Planner {
                     .value
                     .as_ref()
                     .map_or(0, |_| history.benefit(graph.1, path, child.runtime)),
-                bytes: u64::from(child.size_in_bytes),
+                bytes: child.size_in_bytes,
                 last_access: child.last_access,
                 index,
             };

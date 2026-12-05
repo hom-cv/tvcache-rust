@@ -8,6 +8,11 @@ pub type CacheSharedObject = Arc<Mutex<TVCache>>;
 pub type TcgSharedObject = Arc<Mutex<ToolCallGraph>>;
 pub type CacheSnapshotObject = Vec<(String, TcgSharedObject)>;
 
+pub struct SandboxSnapshot {
+    pub id: String,
+    pub size_bytes: Option<u64>,
+}
+
 // Lock ordering: never acquire the cache map while holding a TCG, or hold two
 // TCG locks at once. Most requests release the map lock before locking a TCG.
 // Bounded policies keep the map locked across admission, ranking, and insertion,
@@ -17,11 +22,12 @@ pub type CacheSnapshotObject = Vec<(String, TcgSharedObject)>;
 // covered by that TCG's own lock, so request handlers never share a lock across TCGs.
 
 pub enum Request {
+    SnapshotControl { json: String },
     Insert {
         task_id: String,
         path: Vec<String>,
         value: Option<String>,
-        sandbox_id: Option<String>,
+        sandbox: Option<SandboxSnapshot>,
         // Milliseconds. u32 (~49.7 days) because long tool calls (multi-hour
         // test suites) are precisely the ones worth caching.
         runtime: u32,

@@ -1,5 +1,7 @@
 # tvcache
 
+Capacity is now enforced on insertion for TTL/watermark, LRU, LFU and cost-aware. Every policy can recreate missing graph parents, and TTL/watermark prunes toward the configured low watermark. The TCP listener enables `TCP_NODELAY`. Use the [timed terminal workflow](analysis/pilot/README.md) for comparisons with sandbox execution.
+
 An in-memory cache server for **agentic RL rollouts**. It stores the result of
 each tool call, keyed by the sequence of state-mutating calls that produced it,
 so that identical rollout prefixes execute once instead of once per rollout. It
@@ -138,6 +140,11 @@ that would be inserted on a miss, and uncached `runtime_ms`. Use `null` for a
 call whose result is ineligible for admission. Use a one-element path for
 read-only results with no stateful prefix.
 
+Add `snapshot_bytes` when a call has a measured snapshot. Replay offers the
+snapshot on a miss and counts its bytes in the budget while it is cached.
+The simulator reports peak combined cache bytes and peak measured snapshot
+bytes. A value can still be admitted if its measured snapshot is declined.
+
 ```jsonl
 {"task_id":"example","path":["a"],"value":"A","runtime_ms":10}
 {"task_id":"example","path":["a"],"value":"A","runtime_ms":10}
@@ -158,8 +165,12 @@ cargo run --release -- --simulate=calls.jsonl --eviction-policy=cost_aware --hig
 The report gives hit rate, tool execution time avoided, rejected inserts, and
 peak accounted bytes after enforcing the policy. Replay uses the live request
 handler. It models exact result lookups and excludes sandbox restore time and
-network overhead. For `ttl_and_watermark`, replay checks the watermark after
-each insert. The live server checks it on its five-second timer.
+network overhead. TTL/watermark enforces capacity on insertion; the live server also runs periodic expiry and watermark maintenance.
+
+Accounted bytes cover resident graph data and measured snapshot storage.
+Eviction releases the budget charge when the cache stops serving the snapshot.
+In a live run, the sandbox manager deletes the stored snapshot after active
+leases end. Track actual process memory and storage separately.
 
 Policy rankings live in separate files under `src/eviction/`. Add a policy name
 and its ranking there to make it available to both entry points.
@@ -186,6 +197,11 @@ is the reference encoder/decoder.
 | 8 | `ListHotSandboxes` | Most-useful sandboxes (descending lpm score) for pre-forking. |
 | 9 | `ReportForkCost` | Fold a fork-time sample into the task EMA. |
 | 10 | `GetForkCost` | Read the task's fork-cost EMA. |
+| 11 | `SnapshotControl` | JSON online snapshot decisions, cost reports and budget reservations. |
+
+In `Insert`, the sandbox flag is `0` for no sandbox, `1` for a handle with
+an unknown size, and `2` for a handle followed by its big-endian `u64` size
+in bytes. Tags `0` and `1` retain their existing wire layout.
 
 ## Roadmap
 

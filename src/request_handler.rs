@@ -9,7 +9,7 @@ use crate::{
     tvcache::tcg_entries_to_json,
     types::{
         CacheSharedObject, ReclaimableSandbox, Request, Response, SandboxCandidate,
-        SandboxEvictionRecord,
+        SandboxEvictionRecord, SandboxSnapshot,
     },
 };
 
@@ -47,7 +47,6 @@ impl RequestHandler {
                 let task_id = protocol_primitives::read_string_u16(stream).await?;
                 let path = protocol_primitives::read_path(stream).await?;
                 let mut value = None;
-                let mut sandbox_id = None;
                 let mut ttl: Option<u32> = None;
 
                 let runtime = protocol_primitives::read_u32(stream).await?;
@@ -63,17 +62,23 @@ impl RequestHandler {
                     ));
                 }
 
-                // getting sandbox id
-                let sandbox_id_exists = protocol_primitives::read_u8(stream).await?;
-
-                if sandbox_id_exists == 1 {
-                    sandbox_id = Some(protocol_primitives::read_string_u16(stream).await?);
-                } else if sandbox_id_exists != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid sandbox id exists flag: {sandbox_id_exists}"),
-                    ));
-                }
+                let sandbox = match protocol_primitives::read_u8(stream).await? {
+                    0 => None,
+                    flag @ (1 | 2) => Some(SandboxSnapshot {
+                        id: protocol_primitives::read_string_u16(stream).await?,
+                        size_bytes: if flag == 2 {
+                            Some(protocol_primitives::read_u64(stream).await?)
+                        } else {
+                            None
+                        },
+                    }),
+                    flag => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid sandbox flag: {flag}"),
+                        ));
+                    }
+                };
 
                 let ttl_exists = protocol_primitives::read_u8(stream).await?;
 
@@ -90,7 +95,7 @@ impl RequestHandler {
                     task_id,
                     path,
                     value,
-                    sandbox_id,
+                    sandbox,
                     runtime,
                     ttl,
                     ttl_present: ttl_exists == 1,
@@ -154,6 +159,8 @@ impl RequestHandler {
                 Ok(Request::GetForkCost { task_id })
             }
 
+            11 => Ok(Request::SnapshotControl { json: protocol_primitives::read_string_u32(stream).await? }),
+
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown request type: {request_type}"),
@@ -163,76 +170,30 @@ impl RequestHandler {
 
     pub(crate) async fn execute_request(&self, request: Request) -> Response {
         match request {
+            Request::SnapshotControl { json } => self.snapshot_control(&json).await,
             Request::Insert {
                 task_id,
                 path,
                 value,
-                sandbox_id,
+                mut sandbox,
                 runtime,
                 ttl_present,
                 ttl,
-            } => {
+            } => loop {
                 let mut cache = self.cache.lock().await;
                 let tcg = cache.get_tcg(task_id.clone());
-                let policy = self.eviction.policy_name;
-                let use_cost_model = policy == EvictionPolicyName::CostAware;
+                let sized_snapshot = sandbox
+                    .as_ref()
+                    .is_some_and(|entry| entry.size_bytes.is_some());
+                let retry_value = sized_snapshot && value.is_some();
                 let rejected = Response::InsertResult {
                     value_inserted: false,
                     sandbox_inserted: false,
                 };
-                if policy.is_bounded() {
-                    let budget = self.eviction.high_watermark_bytes;
-                    let size = tcg.lock().await.insertion_size(
-                        &path,
-                        value.as_deref(),
-                        sandbox_id.as_deref(),
-                        use_cost_model,
-                    );
-                    let Some(size) = size.filter(|size| {
-                        size.entry_bytes <= u64::from(u32::MAX)
-                            && size.entry_bytes + size.ancestor_bytes + size.missing_ancestor_bytes
-                                <= budget
-                    }) else {
-                        // Evicting other entries cannot fit this path.
-                        return rejected;
-                    };
-                    let entries = cache.entries_snapshot();
-                    let projected = subtree::total_size(&entries).await - size.previous_bytes
-                        + size.entry_bytes
-                        + size.missing_ancestor_bytes;
-                    let bytes_to_free = projected.saturating_sub(budget);
-                    if bytes_to_free > 0 {
-                        if let Some(rank) = policy.bounded_rank() {
-                            subtree::prune_to_fit(
-                                &entries,
-                                bytes_to_free,
-                                rank,
-                                Some((&task_id, &path)),
-                            )
-                            .await;
-                        } else {
-                            // A merge into an existing value does not add another
-                            // source of savings. Snapshot handles add size only.
-                            let incoming_benefit = if value.is_some() && !size.had_value {
-                                cache.recent_requests.benefit(&task_id, &path, runtime)
-                            } else {
-                                0
-                            };
-                            if !cost_aware::admit_under_pressure(
-                                &entries,
-                                &cache.recent_requests,
-                                (&task_id, &path),
-                                bytes_to_free,
-                                incoming_benefit,
-                            )
-                            .await
-                            {
-                                return rejected;
-                            }
-                        }
-                    }
-                } else {
-                    drop(cache);
+                cache.snapshots.expire();
+                if !self.admit_locked(&mut cache, &task_id, &path, value.as_deref(), sandbox.as_ref(), runtime, None).await {
+                    if retry_value { sandbox = None; continue; }
+                    return rejected;
                 }
 
                 let (value_inserted, sandbox_inserted) = {
@@ -240,19 +201,19 @@ impl RequestHandler {
                     tcg.insert(
                         path,
                         value,
-                        sandbox_id,
+                        sandbox,
                         runtime,
                         ttl,
                         ttl_present,
-                        use_cost_model,
+                        true,
                     )
                 };
 
-                Response::InsertResult {
+                break Response::InsertResult {
                     value_inserted,
                     sandbox_inserted,
-                }
-            }
+                };
+            },
 
             Request::Find { task_id, path } => {
                 let mut cache = self.cache.lock().await;
@@ -438,6 +399,110 @@ impl RequestHandler {
                 Response::ForkCost { fork_cost_ms }
             }
         }
+    }
+
+    async fn admit_locked(
+        &self, cache: &mut crate::tvcache::TVCache, task_id: &str, path: &[String],
+        value: Option<&str>, sandbox: Option<&SandboxSnapshot>, runtime: u32,
+        snapshot_benefit: Option<u128>,
+    ) -> bool {
+        let policy = self.eviction.policy_name;
+        if !policy.is_bounded() { return true; }
+        let budget = self.eviction.high_watermark_bytes.saturating_sub(cache.snapshots.reserved_bytes());
+        let tcg = cache.get_tcg(task_id.to_owned());
+        let size = tcg.lock().await.insertion_size(path, value, sandbox, true);
+        let Some(size) = size.filter(|s| s.entry_bytes.checked_add(s.ancestor_bytes)
+            .and_then(|n| n.checked_add(s.missing_ancestor_bytes)).is_some_and(|n| n <= budget)) else { return false; };
+        let entries = cache.entries_snapshot();
+        let retained = subtree::total_size(&entries).await.saturating_sub(size.previous_bytes);
+        let remaining = budget - size.entry_bytes - size.missing_ancestor_bytes;
+        let mut bytes_to_free = retained.saturating_sub(remaining);
+        if bytes_to_free > 0 && policy == EvictionPolicyName::TtlAndWatermark {
+            let target = self.eviction.low_watermark_bytes.min(budget)
+                .max(size.entry_bytes + size.missing_ancestor_bytes + size.ancestor_bytes);
+            bytes_to_free = retained.saturating_sub(target - size.entry_bytes - size.missing_ancestor_bytes);
+        }
+        if bytes_to_free == 0 { return true; }
+        if let Some(rank) = policy.bounded_rank() {
+            subtree::prune_to_fit(&entries, bytes_to_free, rank, Some((task_id, path))).await;
+            true
+        } else {
+            let benefit = snapshot_benefit.unwrap_or_else(|| if value.is_some() && !size.had_value {
+                cache.recent_requests.benefit(task_id, path, runtime)
+            } else { 0 });
+            cost_aware::admit_under_pressure(&entries, &cache.recent_requests, (task_id, path), bytes_to_free, benefit).await
+        }
+    }
+
+    async fn snapshot_control(&self, json: &str) -> Response {
+        use crate::snapshot_policy::{Control, Reservation};
+        use serde_json::json;
+        let command = match serde_json::from_str::<Control>(json) {
+            Ok(c) => c, Err(e) => return Response::Error { message: format!("invalid snapshot control: {e}") },
+        };
+        let mut cache = self.cache.lock().await;
+        cache.snapshots.expire();
+        let reply = match command {
+            Control::Observe { task, rollout, path } => {
+                cache.snapshots.observe(task, rollout, path, self.eviction.recent_request_window.get());
+                json!({"ok": true})
+            }
+            Control::Report { task, path, kind, duration_us } => {
+                cache.snapshots.report(task, path, kind, duration_us);
+                json!({"ok": true})
+            }
+            Control::Restore { task, path, live_depth, live_usable, snapshot_depth, initial_restore_us, initial_startup_us } => {
+                cache.snapshots.restore(&task, &path, live_depth, live_usable, snapshot_depth, initial_restore_us, initial_startup_us)
+            }
+            Control::Reserve { task, rollout, path, estimated_bytes, initial_create_us, initial_restore_us, initial_startup_us } => {
+                let tcg = cache.get_tcg(task.clone());
+                let checkpoints = { let g = tcg.lock().await; crate::snapshot_policy::checkpoints(&g.root, &path) };
+                let mut decision = cache.snapshots.plan(&task, &rollout, &path, &checkpoints,
+                    initial_create_us, initial_restore_us, initial_startup_us);
+                if checkpoints.contains(&path.len()) || cache.snapshots.pending_path(&task, &path) {
+                    decision["create"] = json!(false); decision["reason"] = json!("already_stored_or_pending");
+                }
+                if decision["create"] == true {
+                    if let Some(bytes) = estimated_bytes.filter(|n| *n > 0 && *n < u64::MAX / 2) {
+                        let id = cache.snapshots.next_token();
+                        let sandbox = SandboxSnapshot { id: format!("reserved-{id:040}"), size_bytes: Some(bytes) };
+                        let benefit = decision["expected_net_us"].as_u64().unwrap_or(0) / 1000;
+                        if self.admit_locked(&mut cache, &task, &path, None, Some(&sandbox), 0, Some(u128::from(benefit))).await {
+                            // Reserve incremental accounted bytes, including missing keys.
+                            // Recheck graph changes and actual payload size at commit.
+                            let size = tcg.lock().await.insertion_size(&path, None, Some(&sandbox), true).unwrap();
+                            let charge = size.entry_bytes + size.missing_ancestor_bytes - size.previous_bytes;
+                            let now_us = cache.snapshots.now_us();
+                            cache.snapshots.reservations.insert(id, Reservation::new(task, path, charge, benefit, now_us));
+                            decision["token"] = json!(id);
+                            decision["reserved_bytes"] = json!(charge);
+                        } else { decision["create"] = json!(false); decision["reason"] = json!("admission_declined"); }
+                    } else { decision["create"] = json!(false); decision["reason"] = json!("size_estimate_required"); }
+                }
+                decision
+            }
+            Control::Cancel { token } => { cache.snapshots.reservations.remove(&token); json!({"ok": true}) }
+            Control::Owns { task, sandbox_id } => {
+                let owned = if let Some(tcg) = cache.peek_tcg(&task) {
+                    let graph = tcg.lock().await;
+                    graph.sandbox_references.get(&sandbox_id).copied().unwrap_or(0) > 0 ||
+                        graph.root.walk_subtcg(false, &mut |found, node| found || node.sandbox_id.as_deref() == Some(sandbox_id.as_str()))
+                } else { false };
+                json!({"owned":owned})
+            }
+            Control::Commit { token, sandbox_id, snapshot_bytes } => {
+                if let Some(r) = cache.snapshots.reservations.remove(&token) {
+                    let sandbox = SandboxSnapshot { id: sandbox_id, size_bytes: Some(snapshot_bytes) };
+                    let admitted = snapshot_bytes < u64::MAX / 2 && self.admit_locked(&mut cache, &r.task, &r.path, None,
+                        Some(&sandbox), 0, Some(u128::from(r.benefit))).await;
+                    let inserted = if admitted {
+                        cache.get_tcg(r.task).lock().await.insert(r.path, None, Some(sandbox), 0, None, false, true).1
+                    } else { false };
+                    json!({"sandbox_inserted": inserted})
+                } else { json!({"sandbox_inserted": false, "reason": "reservation_expired_or_cancelled"}) }
+            }
+        };
+        Response::Json { json: reply.to_string() }
     }
 
     async fn write_response(
@@ -628,13 +693,103 @@ mod tests {
         keys.iter().map(|key| key.to_string()).collect()
     }
 
+    async fn snapshot_json(handler: &RequestHandler, data: serde_json::Value) -> serde_json::Value {
+        let Response::Json { json } = handler.snapshot_control(&data.to_string()).await else { panic!("expected JSON") };
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reservations_hide_pending_snapshots_and_protect_capacity_for_every_policy() {
+        use serde_json::json;
+        for policy_name in [EvictionPolicyName::TtlAndWatermark, EvictionPolicyName::Lru,
+                            EvictionPolicyName::Lfu, EvictionPolicyName::CostAware] {
+            let cache = Arc::new(Mutex::new(TVCache::new()));
+            let handler = RequestHandler::new(cache.clone(), EvictionPolicyConfig {
+                policy_name, high_watermark_bytes: 600, low_watermark_bytes:500, ..Default::default()
+            });
+            insert(&handler,&["p"],None).await;
+            snapshot_json(&handler,json!({"op":"observe","task":"task","rollout":"a","path":["p","v"]})).await;
+            snapshot_json(&handler,json!({"op":"report","task":"task","path":["p"],"kind":"execute","duration_us":10000})).await;
+            let reserve=json!({"op":"reserve","task":"task","rollout":"b","path":["p"],"estimated_bytes":400,
+                "initial_create_us":1000,"initial_restore_us":2000,"initial_startup_us":1000});
+            let reply=snapshot_json(&handler,reserve.clone()).await;
+            let token=reply["token"].as_u64().expect("useful state fits");
+            assert_eq!(snapshot_json(&handler,reserve).await["reason"],"already_stored_or_pending");
+            assert!(matches!(handler.execute_request(Request::Find {task_id:"task".into(),path:path(&["p"])}).await,
+                Response::FindResult { sandbox_id:None, .. }));
+            let occupied=cache.lock().await.snapshots.reserved_bytes();
+            assert!(occupied>=400 && occupied<=600);
+            let answer=handler.execute_request(Request::Insert {task_id:"task".into(),path:path(&["other"]),
+                value:Some("x".repeat(500)),sandbox:None,runtime:1,ttl:None,ttl_present:false}).await;
+            assert!(matches!(answer,Response::InsertResult {value_inserted:false,..}));
+            let committed=snapshot_json(&handler,json!({"op":"commit","token":token,
+                "sandbox_id":"tvcache-snapshot-00000000000000000000000000000000","snapshot_bytes":400})).await;
+            assert_eq!(committed["sandbox_inserted"],true);
+            assert_eq!(cache.lock().await.snapshots.reserved_bytes(),0);
+            let entries=cache.lock().await.entries_snapshot();
+            assert!(subtree::total_size(&entries).await<=600);
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_size_overrun_declines_without_publishing_and_cancel_releases_capacity() {
+        use serde_json::json;
+        let cache=Arc::new(Mutex::new(TVCache::new()));
+        let handler=RequestHandler::new(cache.clone(),EvictionPolicyConfig {high_watermark_bytes:600,..Default::default()});
+        snapshot_json(&handler,json!({"op":"observe","task":"task","rollout":"a","path":["p","v"]})).await;
+        snapshot_json(&handler,json!({"op":"report","task":"task","path":["p"],"kind":"execute","duration_us":10000})).await;
+        let reserve=json!({"op":"reserve","task":"task","rollout":"b","path":["p"],"estimated_bytes":100,
+            "initial_create_us":1000,"initial_restore_us":2000,"initial_startup_us":1000});
+        let token=snapshot_json(&handler,reserve.clone()).await["token"].as_u64().unwrap();
+        assert_eq!(snapshot_json(&handler,json!({"op":"commit","token":token,"sandbox_id":"oversize","snapshot_bytes":700})).await["sandbox_inserted"],false);
+        let token=snapshot_json(&handler,reserve).await["token"].as_u64().unwrap();
+        snapshot_json(&handler,json!({"op":"cancel","token":token})).await;
+        assert_eq!(cache.lock().await.snapshots.reserved_bytes(),0);
+    }
+
+    #[tokio::test]
+    async fn all_policies_can_cache_a_child_after_its_parent_was_skipped() {
+        for policy_name in [EvictionPolicyName::None, EvictionPolicyName::TtlAndWatermark,
+                            EvictionPolicyName::Lru, EvictionPolicyName::Lfu, EvictionPolicyName::CostAware] {
+            let cache = Arc::new(Mutex::new(TVCache::new()));
+            let handler = RequestHandler::new(cache.clone(), EvictionPolicyConfig {
+                policy_name, high_watermark_bytes: 70, ..Default::default()
+            });
+            insert(&handler, &["x"], None).await;
+            handler.execute_request(Request::Find { task_id: "task".into(), path: path(&["p", "h"]) }).await;
+            assert!(matches!(insert(&handler, &["p", "h"], None).await,
+                Response::InsertResult { value_inserted: true, .. }));
+            assert!(matches!(handler.execute_request(Request::Find {
+                task_id: "task".into(), path: path(&["p"]),
+            }).await, Response::FindResult { value: None, .. }));
+            let graph = cache.lock().await.peek_tcg("task").unwrap();
+            let graph = graph.lock().await;
+            assert_eq!(graph.root.children["p"].number_of_cache_hits, 0);
+            if policy_name != EvictionPolicyName::None { assert!(graph.size_in_bytes <= 70); }
+        }
+    }
+
+    #[tokio::test]
+    async fn ttl_capacity_crossing_prunes_toward_the_low_watermark() {
+        let cache = Arc::new(Mutex::new(TVCache::new()));
+        let handler = RequestHandler::new(cache.clone(), EvictionPolicyConfig {
+            high_watermark_bytes: 105, low_watermark_bytes: 35, ..Default::default()
+        });
+        for key in ["a", "b", "c", "d"] { insert(&handler, &[key], None).await; }
+        let entries = cache.lock().await.entries_snapshot();
+        assert_eq!(subtree::total_size(&entries).await, 35);
+    }
+
     async fn insert(handler: &RequestHandler, keys: &[&str], sandbox_id: Option<&str>) -> Response {
         handler
             .execute_request(Request::Insert {
                 task_id: "task".into(),
                 path: path(keys),
                 value: Some("v".into()),
-                sandbox_id: sandbox_id.map(str::to_string),
+                sandbox: sandbox_id.map(|id| SandboxSnapshot {
+                    id: id.to_string(),
+                    size_bytes: None,
+                }),
                 runtime: 1,
                 ttl: None,
                 ttl_present: false,
@@ -716,7 +871,7 @@ mod tests {
                         task_id: index.to_string(),
                         path: path(&["a"]),
                         value: Some("v".into()),
-                        sandbox_id: None,
+                        sandbox: None,
                         runtime: 1,
                         ttl: None,
                         ttl_present: false,

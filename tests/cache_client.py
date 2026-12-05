@@ -75,6 +75,8 @@ def encode_insert(
     sandbox_id: str | None,
     runtime: int,
     ttl: int | None = None,
+    *,
+    snapshot_bytes: int | None = None,
 ) -> bytes:
     encoded = write_u8(INSERT_REQUEST)
     encoded += write_string_u16(task_id)
@@ -85,9 +87,15 @@ def encode_insert(
     if value is not None:
         encoded += write_string_u32(value)
 
-    encoded += write_bool(sandbox_id is not None)
-    if sandbox_id is not None:
+    if sandbox_id is None:
+        if snapshot_bytes is not None:
+            raise ValueError("snapshot_bytes requires a sandbox_id")
+        encoded += write_u8(0)
+    else:
+        encoded += write_u8(1 if snapshot_bytes is None else 2)
         encoded += write_string_u16(sandbox_id)
+        if snapshot_bytes is not None:
+            encoded += write_u64(snapshot_bytes)
 
     encoded += write_bool(ttl is not None)
     if ttl is not None:
@@ -661,9 +669,11 @@ class AsyncPersistentCacheClient:
         sandbox_id: str | None,
         runtime: int,
         ttl: int | None = None,
+        *,
+        snapshot_bytes: int | None = None,
     ) -> dict[str, Any]:
         return await self.send_request(
-            encode_insert(task_id, path, value, sandbox_id, runtime, ttl)
+            encode_insert(task_id, path, value, sandbox_id, runtime, ttl, snapshot_bytes=snapshot_bytes)
         )
 
     async def find(self, task_id: str, path: list[str]) -> dict[str, Any]:

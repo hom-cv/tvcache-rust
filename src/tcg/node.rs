@@ -6,6 +6,8 @@ use std::mem::size_of;
 pub struct Node {
     pub children: HashMap<String, Node>,
     pub sandbox_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_bytes: Option<u64>,
     pub value: Option<String>,
     pub runtime: u32, // milliseconds
     pub ttl_present: bool,
@@ -13,7 +15,7 @@ pub struct Node {
     pub inserted_at_seconds: u64,
     pub number_of_cache_hits: u64,
     pub number_of_lpm_hits: u64,
-    pub size_in_bytes: u32, // A single entry can't be more than 4GB, need to update this if we remove sandbox id later.
+    pub size_in_bytes: u64,
     #[serde(skip)]
     pub last_access: u64,
     #[serde(skip)]
@@ -34,16 +36,16 @@ impl Node {
         return acc;
     }
 
-    pub fn update_size_in_bytes(&mut self, path_entry_size_in_bytes: u32) {
+    pub fn update_size_in_bytes(&mut self, path_entry_size_in_bytes: usize) {
         self.size_in_bytes = Self::accounted_size(
-            path_entry_size_in_bytes as usize,
+            path_entry_size_in_bytes,
             self.value.as_deref(),
             self.sandbox_id.as_deref(),
-        ) as u32;
+        ) + self.snapshot_bytes.unwrap_or_default();
     }
 
     pub fn accounted_size(key_bytes: usize, value: Option<&str>, sandbox_id: Option<&str>) -> u64 {
-        // Keep the server's existing byte model, including only the sandbox handle.
+        // Keep the existing metadata charge and add the snapshot payload separately.
         let metadata_bytes = 2 * size_of::<u32>() + size_of::<bool>() + 3 * size_of::<u64>();
         (key_bytes + value.map_or(0, str::len) + sandbox_id.map_or(0, str::len) + metadata_bytes)
             as u64

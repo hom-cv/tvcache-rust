@@ -53,6 +53,8 @@ def test_load_calls_jsonl_filters_direct_mode():
              "elapsed_ms": 2.0, "result": {"ok": True}},
             {"mode": "direct", "repetition": 0, "call_index": 2, "arguments": {"sql": "C"},
              "elapsed_ms": 3.0, "result": {"ok": True}},
+            {"mode": "direct", "repetition": 1, "call_index": 0, "arguments": {"sql": "A"},
+             "elapsed_ms": 1.0, "result": {"ok": True}},
         ]
         path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
         calls = load_calls_jsonl(path)
@@ -107,8 +109,10 @@ def test_snapshot_is_created_after_threshold_and_then_hit():
     # miss again, never accumulating unsnapshotted runtime). With
     # initial_fork_cost_ms=10 and the default snapshot_multiplier=2.0, the
     # threshold is 20ms -- a single 50ms call already crosses it.
+    archive_size = 1024 * 1024
     calls = [
-        ReplayCall(task_id="snap-task", path=(f"k{i}",), cost_ms=50.0, result={"ok": True}, fork_cost_ms=20.0)
+        ReplayCall(task_id="snap-task", path=(f"k{i}",), cost_ms=50.0, result={"ok": True},
+                   fork_cost_ms=20.0, snapshot_archive_bytes=archive_size)
         for i in range(4)
     ]
     results = run_live_sweep(
@@ -117,6 +121,8 @@ def test_snapshot_is_created_after_threshold_and_then_hit():
     )
     r = results[0]
     assert r.snapshot_insertions >= 1, "expected at least one sandbox snapshot to be created"
+    assert r.final_snapshot_bytes == r.snapshot_insertions * archive_size
+    assert r.final_used_bytes > r.final_snapshot_bytes
     print("PASS test_snapshot_is_created_after_threshold_and_then_hit")
 
 

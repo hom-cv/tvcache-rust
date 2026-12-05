@@ -23,6 +23,12 @@ pub async fn read_u32(stream: &mut TcpStream) -> Result<u32, io::Error> {
     Ok(u32::from_be_bytes(buffer))
 }
 
+pub async fn read_u64(stream: &mut TcpStream) -> Result<u64, io::Error> {
+    let mut buffer = [0; 8];
+    stream.read_exact(&mut buffer).await?;
+    Ok(u64::from_be_bytes(buffer))
+}
+
 pub async fn read_string_u16(stream: &mut TcpStream) -> Result<String, io::Error> {
     let len = read_u16(stream).await? as usize;
     read_string_bytes(stream, len).await

@@ -1,5 +1,5 @@
 use crate::tcg::Node;
-use crate::types::SandboxCandidate;
+use crate::types::{SandboxCandidate, SandboxSnapshot};
 use crate::utils;
 use serde::Serialize;
 use std::collections::hash_map::Entry;
@@ -23,6 +23,7 @@ pub struct ToolCallGraph {
     pub number_of_nodes: u32,
     pub number_of_sandboxes: u32,
     pub size_in_bytes: u64,
+    pub snapshot_bytes: u64,
     // sandbox_id -> reference count; only positive counts are stored, an
     // absent entry means a count of zero.
     pub sandbox_references: BTreeMap<String, u32>,
@@ -39,7 +40,7 @@ impl ToolCallGraph {
         &self,
         path: &[String],
         value: Option<&str>,
-        sandbox_id: Option<&str>,
+        sandbox: Option<&SandboxSnapshot>,
         allow_missing_ancestors: bool,
     ) -> Option<InsertionSize> {
         let (key, parents) = path.split_last()?;
@@ -49,11 +50,9 @@ impl ToolCallGraph {
         for component in parents {
             parent = parent.and_then(|node| node.children.get(component));
             match parent {
-                Some(node) => ancestor_bytes += u64::from(node.size_in_bytes),
+                Some(node) => ancestor_bytes += node.size_in_bytes,
                 None if allow_missing_ancestors => {
-                    let size =
-                        u32::try_from(Node::accounted_size(component.len(), None, None)).ok()?;
-                    missing_ancestor_bytes += u64::from(size);
+                    missing_ancestor_bytes += Node::accounted_size(component.len(), None, None);
                 }
                 None => return None,
             }
@@ -61,16 +60,20 @@ impl ToolCallGraph {
 
         let existing = parent.and_then(|node| node.children.get(key));
         let existing_value = existing.and_then(|node| node.value.as_deref());
-        let existing_sandbox = existing.and_then(|node| node.sandbox_id.as_deref());
+        let (sandbox_id, snapshot_bytes) = match existing {
+            Some(node) if node.sandbox_id.is_some() => {
+                (node.sandbox_id.as_deref(), node.snapshot_bytes)
+            }
+            _ => sandbox.map_or((None, None), |sandbox| {
+                (Some(sandbox.id.as_str()), sandbox.size_bytes)
+            }),
+        };
         Some(InsertionSize {
             ancestor_bytes,
             missing_ancestor_bytes,
-            previous_bytes: existing.map_or(0, |node| u64::from(node.size_in_bytes)),
-            entry_bytes: Node::accounted_size(
-                key.len(),
-                value.or(existing_value),
-                existing_sandbox.or(sandbox_id),
-            ),
+            previous_bytes: existing.map_or(0, |node| node.size_in_bytes),
+            entry_bytes: Node::accounted_size(key.len(), value.or(existing_value), sandbox_id)
+                .checked_add(snapshot_bytes.unwrap_or_default())?,
             had_value: existing_value.is_some(),
         })
     }
@@ -79,13 +82,25 @@ impl ToolCallGraph {
         &mut self,
         path: Vec<String>,
         value: Option<String>,
-        sandbox_id: Option<String>,
+        sandbox: Option<SandboxSnapshot>,
         runtime: u32,
         ttl: Option<u32>,
         ttl_exists: bool,
         allow_missing_ancestors: bool,
     ) -> (bool, bool) {
-        if path.is_empty() {
+        let Some(size) = self.insertion_size(
+            &path,
+            value.as_deref(),
+            sandbox.as_ref(),
+            allow_missing_ancestors,
+        ) else {
+            return (false, false);
+        };
+        if (self.size_in_bytes - size.previous_bytes)
+            .checked_add(size.entry_bytes)
+            .and_then(|bytes| bytes.checked_add(size.missing_ancestor_bytes))
+            .is_none()
+        {
             return (false, false);
         }
 
@@ -99,9 +114,9 @@ impl ToolCallGraph {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) if allow_missing_ancestors => {
                         // The insertion size check has already accounted for this path node.
-                        let size_in_bytes = Node::accounted_size(key_bytes, None, None) as u32;
+                        let size_in_bytes = Node::accounted_size(key_bytes, None, None);
                         self.number_of_nodes += 1;
-                        self.size_in_bytes += u64::from(size_in_bytes);
+                        self.size_in_bytes += size_in_bytes;
                         entry.insert(Node {
                             size_in_bytes,
                             last_access: ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed),
@@ -111,7 +126,7 @@ impl ToolCallGraph {
                     Entry::Vacant(_) => return (false, false),
                 };
             } else {
-                let path_entry_size_in_bytes = p.len() as u32;
+                let path_entry_size_in_bytes = p.len();
                 let mut sandbox_id_consumed = false;
 
                 let (new_node, old_size_in_bytes, is_new_node) = match curr.children.entry(p) {
@@ -146,8 +161,10 @@ impl ToolCallGraph {
                     }
                 }
 
-                if sandbox_id.is_some() && new_node.sandbox_id.is_none() {
-                    new_node.sandbox_id = sandbox_id;
+                if let Some(sandbox) = sandbox.filter(|_| new_node.sandbox_id.is_none()) {
+                    new_node.sandbox_id = Some(sandbox.id);
+                    new_node.snapshot_bytes = sandbox.size_bytes;
+                    self.snapshot_bytes += sandbox.size_bytes.unwrap_or_default();
                     self.number_of_sandboxes += 1;
                     sandbox_id_consumed = true;
                 }
@@ -156,7 +173,7 @@ impl ToolCallGraph {
 
                 new_node.update_size_in_bytes(path_entry_size_in_bytes);
                 self.size_in_bytes =
-                    self.size_in_bytes - old_size_in_bytes as u64 + new_node.size_in_bytes as u64;
+                    self.size_in_bytes - old_size_in_bytes + new_node.size_in_bytes;
 
                 return (true, sandbox_id_consumed);
             }
@@ -193,9 +210,9 @@ impl ToolCallGraph {
                 }
 
                 if curr_path.len() == path_len {
-                    curr.number_of_cache_hits += 1;
                     value_of_path = curr.value.clone();
                     if value_of_path.is_some() {
+                        curr.number_of_cache_hits += 1;
                         curr.eviction_hits += 1;
                         curr.last_access = ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
                     }
@@ -292,18 +309,16 @@ impl ToolCallGraph {
         }
 
         curr.sandbox_id = None;
+        self.snapshot_bytes -= curr.snapshot_bytes.take().unwrap_or_default();
         self.number_of_sandboxes -= 1;
 
-        let path_entry_size_in_bytes = sandbox_path
-            .last()
-            .map_or(0, |path_entry| path_entry.len() as u32);
+        let path_entry_size_in_bytes = sandbox_path.last().map_or(0, |path_entry| path_entry.len());
 
         let old_size_in_bytes = curr.size_in_bytes;
 
         curr.update_size_in_bytes(path_entry_size_in_bytes);
 
-        self.size_in_bytes =
-            self.size_in_bytes - old_size_in_bytes as u64 + curr.size_in_bytes as u64;
+        self.size_in_bytes = self.size_in_bytes - old_size_in_bytes + curr.size_in_bytes;
     }
 
     pub fn drain_reclaimable_sandboxes(&mut self) -> Vec<String> {

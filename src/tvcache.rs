@@ -12,6 +12,7 @@ use crate::{
 pub struct TVCache {
     pub tcgs: HashMap<String, TcgSharedObject>,
     pub(crate) recent_requests: RecentRequests,
+    pub(crate) snapshots: crate::snapshot_policy::SnapshotState,
 }
 
 impl TVCache {
@@ -39,7 +40,7 @@ impl TVCache {
         for (task_id, tcg_arc_object) in self.tcgs.iter() {
             result.push((task_id.clone(), tcg_arc_object.clone()));
         }
-
+        result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         result
     }
 }

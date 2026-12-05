@@ -1,12 +1,14 @@
-use std::io::{self, BufRead};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    cache_policy_enforcer,
     eviction::{subtree, EvictionPolicyConfig, EvictionPolicyName},
     request_handler::RequestHandler,
-    types::{CacheSharedObject, Request, Response},
+    types::{CacheSharedObject, Request, Response, SandboxSnapshot},
 };
 
 #[derive(Deserialize)]
@@ -15,6 +17,17 @@ struct Call {
     path: Vec<String>,
     value: Option<String>,
     runtime_ms: u32,
+    #[serde(default)]
+    snapshot_bytes: Option<u64>,
+    observed_runtime_us: Option<u64>,
+    group: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+struct GroupSummary {
+    hits: u64,
+    misses: u64,
+    observed_tool_time_saved_us: u64,
 }
 
 #[derive(Default, Serialize)]
@@ -28,7 +41,13 @@ pub(crate) struct Summary {
     hit_rate: f64,
     rejected_inserts: u64,
     tool_time_saved_ms: u64,
+    observed_tool_time_saved_us: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, GroupSummary>,
     peak_cache_bytes: u64,
+    snapshot_bytes_at_peak_cache: u64,
+    peak_snapshot_bytes: u64,
+    snapshot_insertions: u64,
 }
 
 pub(crate) async fn replay(
@@ -62,7 +81,9 @@ pub(crate) async fn replay(
             return Err(invalid("task_id and path must be nonempty"));
         }
 
-        let Response::FindResult { value, .. } = handler
+        let Response::FindResult {
+            value, sandbox_id, ..
+        } = handler
             .execute_request(Request::Find {
                 task_id: call.task_id.clone(),
                 path: call.path.clone(),
@@ -71,8 +92,23 @@ pub(crate) async fn replay(
         else {
             unreachable!("find returns a find result")
         };
+        if let Some(sandbox_id) = sandbox_id {
+            handler
+                .execute_request(Request::UnrefSandbox {
+                    task_id: call.task_id.clone(),
+                    sandbox_id,
+                })
+                .await;
+        }
 
-        if let Some(value) = value {
+        let observed_us = call
+            .observed_runtime_us
+            .unwrap_or(u64::from(call.runtime_ms) * 1000);
+        let group = call
+            .group
+            .map(|group| summary.groups.entry(group).or_default());
+
+        if let Some(value) = value.filter(|_| call.value.is_some()) {
             if call
                 .value
                 .as_ref()
@@ -82,15 +118,29 @@ pub(crate) async fn replay(
             }
             summary.hits += 1;
             summary.tool_time_saved_ms += u64::from(call.runtime_ms);
+            summary.observed_tool_time_saved_us += observed_us;
+            if let Some(group) = group {
+                group.hits += 1;
+                group.observed_tool_time_saved_us += observed_us;
+            }
         } else {
             summary.misses += 1;
+            if let Some(group) = group {
+                group.misses += 1;
+            }
             if let Some(value) = call.value {
-                let Response::InsertResult { value_inserted, .. } = handler
+                let Response::InsertResult {
+                    value_inserted,
+                    sandbox_inserted,
+                } = handler
                     .execute_request(Request::Insert {
                         task_id: call.task_id,
                         path: call.path,
                         value: Some(value),
-                        sandbox_id: None,
+                        sandbox: call.snapshot_bytes.map(|bytes| SandboxSnapshot {
+                            id: format!("{:032x}", index + 1),
+                            size_bytes: Some(bytes),
+                        }),
                         runtime: call.runtime_ms,
                         ttl: None,
                         ttl_present: false,
@@ -100,14 +150,15 @@ pub(crate) async fn replay(
                     unreachable!("insert returns an insert result")
                 };
                 summary.rejected_inserts += u64::from(!value_inserted);
+                summary.snapshot_insertions += u64::from(sandbox_inserted);
 
-                if config.policy_name == EvictionPolicyName::TtlAndWatermark {
-                    cache_policy_enforcer::enforce_policy(config, cache).await;
-                }
                 let entries = cache.lock().await.entries_snapshot();
-                summary.peak_cache_bytes = summary
-                    .peak_cache_bytes
-                    .max(subtree::total_size(&entries).await);
+                let (bytes, snapshot_bytes) = subtree::total_usage(&entries).await;
+                if bytes > summary.peak_cache_bytes {
+                    summary.peak_cache_bytes = bytes;
+                    summary.snapshot_bytes_at_peak_cache = snapshot_bytes;
+                }
+                summary.peak_snapshot_bytes = summary.peak_snapshot_bytes.max(snapshot_bytes);
             }
         }
     }
@@ -181,6 +232,43 @@ mod tests {
         assert_eq!(summary.hits, 1);
         assert_eq!(summary.rejected_inserts, 1);
         assert_eq!(summary.peak_cache_bytes, 35);
+    }
+
+    #[tokio::test]
+    async fn measured_snapshot_bytes_affect_eviction_and_can_be_declined() {
+        let calls = r#"
+            {"task_id":"t","path":["a"],"value":"a","runtime_ms":10,"snapshot_bytes":100}
+            {"task_id":"t","path":["b"],"value":"b","runtime_ms":10}
+            {"task_id":"t","path":["a"],"value":"a","runtime_ms":10}
+        "#;
+        let wide = simulate_input(EvictionPolicyName::Lru, 202, calls).await;
+        assert_eq!(
+            (wide.hits, wide.peak_cache_bytes, wide.peak_snapshot_bytes),
+            (1, 202, 100)
+        );
+        assert_eq!(wide.snapshot_bytes_at_peak_cache, 100);
+        assert_eq!(wide.snapshot_insertions, 1);
+
+        let narrow = simulate_input(EvictionPolicyName::Lru, 180, calls).await;
+        assert_eq!(
+            (
+                narrow.hits,
+                narrow.peak_cache_bytes,
+                narrow.peak_snapshot_bytes
+            ),
+            (0, 167, 100)
+        );
+
+        for policy in [
+            EvictionPolicyName::Lru,
+            EvictionPolicyName::TtlAndWatermark,
+            EvictionPolicyName::CostAware,
+        ] {
+            let value_only = simulate_input(policy, 70, calls).await;
+            assert_eq!((value_only.hits, value_only.peak_cache_bytes), (1, 70));
+            assert_eq!(value_only.snapshot_insertions, 0);
+            assert_eq!(value_only.peak_snapshot_bytes, 0);
+        }
     }
 
     #[tokio::test]

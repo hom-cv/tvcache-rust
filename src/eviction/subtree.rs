@@ -8,7 +8,8 @@ use super::EvictionResult;
 fn removed_subtree(node: &Node) -> EvictionResult {
     node.walk_subtcg(EvictionResult::default(), &mut |mut result, child| {
         result.nodes_removed += 1;
-        result.size_removed_in_bytes += u64::from(child.size_in_bytes);
+        result.size_removed_in_bytes += child.size_in_bytes;
+        result.snapshot_bytes_removed += child.snapshot_bytes.unwrap_or_default();
         if let Some(id) = &child.sandbox_id {
             result.sandboxes_removed += 1;
             result.sandbox_ids_removed.push(id.clone());
@@ -21,6 +22,7 @@ fn account_removal(graph: &mut ToolCallGraph, result: &EvictionResult) {
     graph.number_of_nodes -= result.nodes_removed;
     graph.number_of_sandboxes -= result.sandboxes_removed;
     graph.size_in_bytes -= result.size_removed_in_bytes;
+    graph.snapshot_bytes -= result.snapshot_bytes_removed;
     // The deletion loop frees the sandbox after its last reference is released.
     graph.add_reclaimable_sandboxes(&result.sandbox_ids_removed);
 }
@@ -60,11 +62,18 @@ pub async fn expire(entries: &CacheSnapshotObject, now_seconds: u64) -> Eviction
 }
 
 pub async fn total_size(entries: &CacheSnapshotObject) -> u64 {
+    total_usage(entries).await.0
+}
+
+pub async fn total_usage(entries: &CacheSnapshotObject) -> (u64, u64) {
     let mut bytes = 0;
+    let mut snapshot_bytes = 0;
     for (_, graph) in entries {
-        bytes += graph.lock().await.size_in_bytes;
+        let graph = graph.lock().await;
+        bytes += graph.size_in_bytes;
+        snapshot_bytes += graph.snapshot_bytes;
     }
-    bytes
+    (bytes, snapshot_bytes)
 }
 
 fn collect_candidates(
