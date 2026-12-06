@@ -17,7 +17,8 @@ from tvclient.snapshot_policy import INITIAL_FORK_COST_SECONDS, SNAPSHOT_COST_MU
 
 def load_input(directory, tasks=None):
     calls, groups, source = load_terminal(directory)
-    rows = [json.loads(line) for line in (directory / "events.jsonl").open() if line.strip()]
+    with (directory / "events.jsonl").open() as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
     starts = {r["trajectory_id"]: r for r in rows if r["event"] == "trajectory_start"}
     tools = sorted((r for r in rows if r["event"] == "tool_call"), key=lambda r: r["start_ns"])
     if tasks:
@@ -69,6 +70,7 @@ def load_input(directory, tasks=None):
         if row["state_mutating"]:
             paths[row["trajectory_id"]] = call.path
     for row in verifiers:
+        duration_ms = row["verification_ms"] if "verification_ms" in row else row["execution_ms"]
         start = starts[row["trajectory_id"]]
         setup = start.get("sandbox_setup", {})
         requests.append({
@@ -77,7 +79,7 @@ def load_input(directory, tasks=None):
             "path": paths[row["trajectory_id"]] + (json.dumps({"TV_CACHE_TOOL_TYPE": "TESTING TOOL"}),),
             "arrival_us": (row["start_ns"] - origin) // 1000,
             "completion_us": (row["end_ns"] - origin) // 1000,
-            "tool_us": round(row["verification_ms"] * 1000),
+            "tool_us": round(duration_ms * 1000),
             "startup_us": round(setup.get("wall_ms", 0) * 1000),
             "value": None, "verifier": True, "snapshot": None, "group": "verifier",
             "state_mutating": False,

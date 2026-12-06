@@ -1,3 +1,24 @@
+# Poster policy comparison
+
+`poster_policy_eval.py` compares the existing cache policies on the accepted terminal trace and four saved SQL query workloads. It uses footprint-based cache budgets, preserves large-budget controls, and audits eviction/hits against the live server. SQL inputs come from the pinned `verl-spider` Git revision; model/query traces and measurement outputs remain outside this repository. Snapshots are explicitly off for this policy comparison. `poster_policy_figures.py` redraws poster PNG/PDF/SVG figures from saved data. SQL values are row-count payload proxies, and terminal state reconstruction still counts against net savings.
+
+```bash
+python tvcache-rust/analysis/pilot/poster_policy_eval.py --trace-dir /path/to/terminal-trace --output-dir /path/to/new-results
+python tvcache-rust/analysis/pilot/poster_policy_figures.py --evaluation /path/to/new-results/evaluation.json --output-dir /path/to/figures
+```
+
+For the December 5 training canaries, pass each job’s exported `*-replay/step-001-training-policy-000/` directory separately. The jobs share an internal run ID. Both used the initial policy before the first optimizer update.
+
+For a multi-batch training run, pass its single job export directory containing `export-summary.json` to `poster_policy_eval.py --trace-dir`. It validates and joins the training batches in `training-input/`, preserves event clocks, and starts one cold cache per policy for the whole training workload. Evaluation batches are listed separately in the combined manifest and excluded. The recorded policy version identifies the producing batch. Verify completed updates from the raw trainer log and per-rank weight-change records.
+
+Draw the actual TVCache graph from a saved poster evaluation with the following command. Use `--case sql-mixed-pressure` for the companion SQL figure. Each capture needs the evaluation's server binary and runs the four policies sequentially on the local server port. Each output includes the GIF, keyframe PNGs, a numbered tool index and the cache history. Use `--history /path/to/history.json` in place of `--evaluation` for offline redraw.
+
+```bash
+python tvcache-rust/analysis/pilot/cache_graph_movie.py --evaluation /path/to/new-results/evaluation.json --case terminal --output-dir /path/to/new-results/cache-graph
+```
+
+The shared policy implementations and their default settings are unchanged. The separate reuse-window sensitivity is exploratory. The following snapshot workflows remain available independently.
+
 # Current snapshot workflow
 
 The real-execution reference defaults to `--snapshot-strategy reuse --snapshot-backend layered`. For the fast model, add `--snapshot-strategy reuse` to the existing `--adaptive-snapshots --snapshot-calibration ...` command. Fast replay still uses the explicitly supplied backend calibration; archive measurements do not become layered measurements. The old adaptive and fixed-threshold modes remain comparison baselines.

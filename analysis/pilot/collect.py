@@ -39,13 +39,37 @@ def load_terminal(directory):
     validation = json.loads((directory / "validation.json").read_text())
     starts = {row["trajectory_id"]: row for row in events if row["event"] == "trajectory_start"}
     ends = {row["trajectory_id"]: row for row in events if row["event"] == "trajectory_end"}
-    assert validation["valid"] and manifest["cache_mode"] == "off" and manifest["training_steps"] == 0
+    assert validation["valid"] and manifest["cache_mode"] == "off"
     assert starts.keys() == ends.keys() and len(starts) == validation["trajectories"]
     assert sum(row["verifier_passed"] for row in ends.values()) == validation["successful_trajectories"]
     records = sorted((row for row in events if row["event"] == "tool_call"), key=lambda row: row["start_ns"])
     calls = load_terminal_bench_trace(directory)
     assert calls and len(calls) == len(records) == validation["tool_calls"]
-    assert all(row["run_id"] == manifest["run_id"] and row["training_step"] is None for row in events)
+    assert all(row["run_id"] == manifest["run_id"] for row in events)
+    collection = {}
+    if manifest.get("kind") == "terminal_bench_1_full_weight_rl":
+        # The producer emits training step v+1 using policy version v.
+        batches = manifest.get("training_batches")
+        if batches is None:
+            batches = {manifest["run_id"]: manifest}
+        identities = {}
+        for run_id, batch in batches.items():
+            version = batch["policy_version"]
+            if batch["phase"] != "training" or type(version) is not int or version < 0:
+                raise ValueError("Expected a training batch with a nonnegative policy version")
+            identities[run_id] = dict(phase="training", training_step=version+1,
+                                      epoch=batch["epoch"], policy_version=version)
+        for row in events:
+            identity = identities[row.get("batch_run_id", manifest["run_id"])]
+            if any(row[k] != v for k, v in identity.items()):
+                raise ValueError("Events disagree with the declared training batch or policy version")
+        if "training_batches" in manifest:
+            collection = dict(phase="training", training_batches=batches)
+        else:
+            collection = identities[manifest["run_id"]]
+    else:
+        assert manifest["training_steps"] == 0
+        assert all(row["training_step"] is None for row in events)
     assert Counter(row["trajectory_id"] for row in records) == Counter({
         key: row["calls"] for key, row in ends.items() if row["calls"]
     })
@@ -103,7 +127,7 @@ def load_terminal(directory):
     assert len(probes) == validation["snapshot_probes"]
 
     model_source = manifest.get("model_source") or {}
-    jobs = manifest.get("source_slurm_job_ids") or [manifest.get("slurm_job_id")]
+    jobs = manifest.get("source_slurm_job_ids") or ([manifest["slurm_job_id"]] if manifest.get("slurm_job_id") else [])
     for path in sorted(directory.glob("worker-manifests/*.json")):
         worker = json.loads(path.read_text())
         assert worker["training_steps"] == 0 and worker["cache_mode"] == "off"
@@ -117,8 +141,9 @@ def load_terminal(directory):
         "kind": manifest.get("kind"),
         "cache_mode": manifest["cache_mode"],
         "training_steps": manifest["training_steps"],
-        "model": model_source.get("model_id"),
-        "model_revision": model_source.get("model_revision"),
+        **collection,
+        "model": model_source.get("model_id") or model_source.get("repo_id"),
+        "model_revision": model_source.get("model_revision") or model_source.get("revision"),
         "trajectories": len(starts),
         "successful_trajectories": validation["successful_trajectories"],
         "trajectories_without_calls": sum(row["calls"] == 0 for row in ends.values()),
